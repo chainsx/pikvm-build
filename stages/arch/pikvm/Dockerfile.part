@@ -30,7 +30,7 @@ RUN pkg-install --assume-installed tessdata \
 		tesseract-data-eng \
 		wiringpi \
 		pastebinit \
-		tmate \
+		tmux \
 		vi-vim-symlink \
 		nano-syntax-highlighting \
 		pwgen \
