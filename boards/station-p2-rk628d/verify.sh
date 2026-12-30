@@ -30,8 +30,9 @@ grep -Fxq 'booti ${kernel_addr_r} - ${fdt_addr_r}' /boot/boot.cmd
 [[ $(od -An -tx4 -j68 -N4 /boot/boot.scr) == *ffffffff ]]
 cmp /boot/boot.cmd /boot/boot.scr 0 72
 grep -azFxq 'bootdelay=2' "${loader:?}"
-grep -aFq "U-Boot SPL $FIREFLY_UBOOT_VERSION" "${loader:?}"
-grep -aFq 'load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} boot.scr && source ${scriptaddr}' "${loader:?}"
+grep -aFq "U-Boot SPL $FIREFLY_UBOOT_VERSION-pikvm" "${loader:?}"
+grep -aFq 'u-boot,spl-boot-device' "$loader"
+grep -aFq 'load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} boot.scr; then source ${scriptaddr}' "${loader:?}"
 # The ARM64 Image must boot in place at 0x02000000 and end below the boot environment buffer.
 [[ $(od -An -tx4 -j56 -N4 /boot/Image) == *644d5241 ]]
 [[ $(od -An -tu8 -j8 -N8 /boot/Image) -eq 0 ]]

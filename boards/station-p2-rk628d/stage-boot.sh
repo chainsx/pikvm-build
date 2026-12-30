@@ -10,6 +10,8 @@ bridge=/i2c@fe5d0000/rk628_csi_v4l2@50
 fdtget "$dtb" /rkcif_mipi_lvds pikvm,rk628
 fdtget "$dtb" "$bridge" rockchip,rgb-to-yuv-full-range
 fdtget "$dtb" "$bridge" rockchip,low-latency
+[[ $(fdtget -t x "$dtb" /reserved-memory/optee@8400000 reg) == '0 8400000 0 1000000' ]]
+fdtget "$dtb" /reserved-memory/optee@8400000 no-map
 # Keep SDR104 and verify that CMD11 is ordered after the VCCIO3 notifier.
 sd=/dwmmc@fe2b0000
 iod=/syscon@fdc20000/io-domains
@@ -44,7 +46,7 @@ install -Dm644 -t "$KERNEL_STAGE_DIR/usr/lib/firmware/ap6275s" \
   "$blobs"/bcmdhd/ap6275s/{config.txt,nvram_ap6275s.txt,clm_bcm43752a2_ag.blob,fw_bcm43752a2_ag.bin}
 grep -Fxq "setenv fdtfile $BOOT_FDT_FILE" "$ROOT/$BOARD_DIR/boot/boot.cmd"
 install -m644 -t "$KERNEL_STAGE_DIR/boot" "$ROOT/$BOARD_DIR/boot/"{boot.cmd,bootEnv.txt}
-# Firefly's source command expects 0xffffffff, not mainline's 0, to end the
-# script length table. Use the mkimage from the same vendor U-Boot tree.
-"${UBOOT_SOURCE_DIR:?}/tools/mkimage" -A arm64 -T script -C none \
+# Use the matching PiKVM tool: a resident Firefly 2017.09 loader needs
+# the all-ones script terminator even after a /boot package update.
+"${UBOOT_OBJ_DIR:?}/tools/mkimage" -A arm64 -T script -C none \
   -d "$KERNEL_STAGE_DIR/boot/boot.cmd" "$KERNEL_STAGE_DIR/boot/boot.scr"

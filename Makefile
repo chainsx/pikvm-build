@@ -200,7 +200,7 @@ image: os
 		of="$(_dir)/$(_dated)" bs=512 seek=$(BOOT_SECTOR) conv=notrunc status=none
 	cmp -n "$$(stat -c %s build/artifacts/$(BOOT_IMAGE))" build/artifacts/$(BOOT_IMAGE) "$(_dir)/$(_dated)" 0 $$((512 * $(BOOT_SECTOR)))
 	if [[ -n "$(call optbool,$(TEST_BOOT))" ]]; then \
-		$(if $(call optbool,$(BOOT_SANDBOX)),git -C build/sources/u-boot-mainline archive $(UBOOT_REF) |,) \
+		$(if $(call optbool,$(BOOT_SANDBOX)),git -C build/sources/u-boot-mainline archive "$$(cat build/artifacts/u-boot-ref)" |,) \
 		$(DOCKER) run --rm -i --network=none --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
 			-v "$(CURDIR)/$(_dir)/$(_dated):/image:ro" -v "$(CURDIR)/$(BOARD_DIR)/tests/test-boot.sh:/test-boot.sh:ro" \
 			$(FIRMWARE_IMAGE) /test-boot.sh; \
