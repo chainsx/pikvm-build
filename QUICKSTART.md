@@ -2,12 +2,12 @@
 
 ## 1. Download and flash
 
-Download the artifact for your board from a successful [Build PiKVM](https://github.com/chainsx/pikvm-build/actions/workflows/build.yml) run and extract the ZIP, or [build your own image](README.md#build-an-image).
+Download your board's image and matching `.sha256` file from the [latest release](https://github.com/chainsx/pikvm-build/releases/latest), or [build your own image](README.md#build-an-image).
 
-| Board | Artifact |
+| Board | Image |
 | --- | --- |
-| Radxa ZERO 3E + LT6911C | `pikvm-zero3-image` |
-| Firefly Station P2 + RK628D | `pikvm-station-p2-rk628d-image` |
+| Radxa ZERO 3E + LT6911C | `v2-hdmi-zero3-aarch64-YYYYMMDD.img.xz` |
+| Firefly Station P2 + RK628D | `v2-hdmi-station-p2-rk628d-aarch64-YYYYMMDD.img.xz` |
 
 **Flashing erases the entire card. Back up your settings and virtual media first.**
 
@@ -37,4 +37,6 @@ IPMI has a separate password. Change its default credentials of `admin` / `admin
 ## Troubleshooting
 
 - **No video** — Check the HDMI connection, set the target computer to 1080p60 and wait for the signal to lock. Use Ethernet and WebRTC for low latency.
-- **Boot issues** — Set the serial console to `1500000 8N1` with flow control off. On the ZERO 3E, set `verbosity=7` in `/boot/bootEnv.txt` for detailed logs. If the microSD card is unstable, add `sd_safe=1` to lower its speed.
+- **Boot issues** — Set the serial console to `1500000 8N1` with flow control off.
+- **Station P2** — Look for `PiKVM Station P2 SD root PARTUUID=` and `Starting kernel`.
+- **ZERO 3E** — Set `verbosity=7` in `/boot/bootEnv.txt` for detailed logs. If the microSD card is unstable, add `sd_safe=1` to lower its speed.

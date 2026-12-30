@@ -3,7 +3,7 @@
 Build Arch Linux ARM images for Rockchip boards with Rockchip MPP hardware video encoding.
 Based on [pikvm/os](https://github.com/pikvm/os) and [pi-builder](https://github.com/mdevaev/pi-builder).
 
-[Download images](https://github.com/chainsx/pikvm-build/actions/workflows/build.yml) · [Quick start](QUICKSTART.md) · [Add a board](boards/README.md) · [Sources and versions](vendor/README.md)
+[Download images](https://github.com/chainsx/pikvm-build/releases/latest) · [Quick start](QUICKSTART.md) · [Add a board](boards/README.md) · [Sources and versions](vendor/README.md)
 
 | Board | HDMI capture | Kernel | `BOARD` |
 | --- | --- | --- | --- |
