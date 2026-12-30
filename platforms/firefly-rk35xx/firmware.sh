@@ -6,8 +6,7 @@ source scripts/target.sh
 JOBS=${JOBS:-$(nproc)}
 ARTIFACT_DIR=$ROOT/build/artifacts
 KERNEL_SOURCE_DIR=$ROOT/build/sources/kernel-firefly-rk356x-vendor
-UBOOT_SOURCE_DIR=$ROOT/build/sources/u-boot-mainline
-UBOOT_OBJ_DIR=$ROOT/build/firefly-u-boot-obj
+UBOOT_SOURCE_DIR=$ROOT/build/sources/u-boot-firefly-rk356x-vendor
 RKBIN_SOURCE_DIR=$ROOT/build/sources/rkbin
 KERNEL_OBJ_DIR=$ROOT/build/firefly-kernel-obj
 KERNEL_STAGE_DIR=$ROOT/build/firefly-kernel-rootfs
@@ -49,34 +48,49 @@ for handler in rk628_csi_probe rk628_csi_query_dv_timings rkcif_{query,g,s}_dv_t
 done
 kmake INSTALL_MOD_PATH="$KERNEL_STAGE_DIR" INSTALL_MOD_STRIP=1 modules_install
 
-# Build both FIT slots from the same binman template, out of tree.
-rm -rf "$UBOOT_OBJ_DIR"
-SOURCE_DATE_EPOCH=$(git -C "$UBOOT_SOURCE_DIR" show -s --format=%ct HEAD)
+# The vendor FIT generator expects in-tree bl31.elf and tee.bin. Its dependencies
+# are incomplete: build SPL, U-Boot and control DT before generating the FIT.
+cd "$UBOOT_SOURCE_DIR"
+export ARCH=arm
+SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
 export SOURCE_DATE_EPOCH
-make -C "$UBOOT_SOURCE_DIR" O="$UBOOT_OBJ_DIR" "$BOOTCONFIG"
-make -C "$UBOOT_SOURCE_DIR" O="$UBOOT_OBJ_DIR" LOCALVERSION= BINMAN_ALLOW_MISSING= \
-  ROCKCHIP_TPL="$RKBIN_SOURCE_DIR/$DDR_BLOB" BL31="$RKBIN_SOURCE_DIR/$BL31_BLOB" \
-  TEE="$RKBIN_SOURCE_DIR/$BL32_BLOB" -j"$JOBS" all
-cd "$UBOOT_OBJ_DIR"
-for option in HUSH_PARSER CMD_ECHO CMD_MMC MMC_SDHCI_ROCKCHIP CMD_PART CMD_SOURCE CMD_IMPORTENV \
-    CMD_FS_GENERIC CMD_BOOTI CMD_FAT CMD_FDT CMD_ENV_EXISTS EFI_PARTITION PARTITION_UUIDS \
-    LEGACY_IMAGE_FORMAT FIREFLY_LEGACY_SCRIPT SPL_ATF SPL_FIT_SIGNATURE SPL_SHA256 SPL_LOAD_FIT \
-    SPL_ROCKCHIP_COMMON_BOARD SPL_BLK SPL_OF_LIBFDT SYS_MMCSD_RAW_MODE_U_BOOT_USE_SECTOR; do
+install -m644 "$RKBIN_SOURCE_DIR/$BL31_BLOB" bl31.elf
+install -m644 "$RKBIN_SOURCE_DIR/$BL32_BLOB" tee.bin
+make "$BOOTCONFIG" "$BOOTCONFIG_FRAGMENT"
+for option in PIKVM_STATION_P2 HUSH_PARSER CMD_ECHO CMD_MMC MMC_SDHCI_ROCKCHIP CMD_PART CMD_SOURCE CMD_IMPORTENV \
+    CMD_FS_GENERIC CMD_BOOTI CMD_FAT EFI_PARTITION \
+    PARTITION_UUIDS SPL_ATF SYS_MMCSD_RAW_MODE_U_BOOT_USE_SECTOR; do
   grep -Fxq "CONFIG_$option=y" .config || { echo "Missing CONFIG_$option" >&2; exit 1; }
 done
+# The disk image has two fixed FIT slots and no vendor uboot or misc partition.
+for option in SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION SPL_AB SILENT_CONSOLE CONSOLE_DISABLE_CLI; do
+  grep -Fxq "# CONFIG_$option is not set" .config || { echo "Unexpected CONFIG_$option" >&2; exit 1; }
+done
+grep -Fxq 'CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH="rk-kernel.dtb"' .config
+make -j"$JOBS" spl/u-boot-spl.bin u-boot.dtb u-boot-nodtb.bin
+make -j"$JOBS" u-boot.itb
+grep -Fxq 'CONFIG_IMAGE_FORMAT_LEGACY=y' include/autoconf.mk
+tools/mkimage -n rk3568 -T rksd -d "$RKBIN_SOURCE_DIR/$DDR_BLOB:spl/u-boot-spl.bin" idbloader.img
+[[ $(fdtget u-boot.dtb /aliases mmc0) == /sdhci@fe310000 ]]
+[[ $(fdtget u-boot.dtb /aliases mmc1) == /dwmmc@fe2b0000 ]]
+order=$(fdtget spl/u-boot-spl.dtb /chosen u-boot,spl-boot-order)
+[[ $order == '/dwmmc@fe2b0000 '* && " $order " == *' /sdhci@fe310000 '* ]]
+grep -aFq "U-Boot SPL $FIREFLY_UBOOT_VERSION(u-boot commit id: $FIREFLY_UBOOT_REF)" idbloader.img
+grep -aFq "U-Boot $FIREFLY_UBOOT_VERSION(u-boot commit id: $FIREFLY_UBOOT_REF)" u-boot.itb
 grep -Fxq 'CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR=0x4000' .config
-grep -Fxq 'CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR_BACKUP=0x6000' .config
-grep -Fxq '# CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION is not set' .config
-grep -aFq "U-Boot SPL $FIREFLY_UBOOT_VERSION-pikvm" idbloader.img
-grep -aFq "U-Boot $FIREFLY_UBOOT_VERSION-pikvm" u-boot.itb
-[[ $(fdtget u-boot.itb /configurations/config-1 description) == "${UBOOT_CONTROL_DT:?}.dtb" ]]
-[[ $(fdtget spl/u-boot-spl.dtb /chosen u-boot,spl-boot-order) == 'same-as-spl /mmc@fe2b0000 /mmc@fe310000' ]]
+grep -Fxq 'CONFIG_SPL_FIT_IMAGE_KB=4096' .config
+grep -Fxq 'CONFIG_SPL_FIT_IMAGE_MULTIPLE=2' .config
 (( $(stat -c %s idbloader.img) <= (0x4000 - BOOT_SECTOR) * 512 ))
-(( $(stat -c %s "$BOOT_IMAGE") <= 16 * 1024 * 1024 - BOOT_SECTOR * 512 ))
+(( $(stat -c %s u-boot.itb) <= 4 * 1024 * 1024 ))
+cp idbloader.img "$BOOT_IMAGE"
+truncate -s $((16 * 1024 * 1024 - BOOT_SECTOR * 512)) "$BOOT_IMAGE"
+for sector in 0x4000 0x6000; do
+  dd if=u-boot.itb of="$BOOT_IMAGE" bs=512 seek=$((sector - BOOT_SECTOR)) conv=notrunc status=none
+done
 "$ROOT/$BOARD_DIR/tests/test-boot.sh" "$PWD/$BOOT_IMAGE"
 install -m644 "$BOOT_IMAGE" "$ARTIFACT_DIR/"
 
-# Package the kernel with boot.scr from the matching PiKVM mkimage.
+# Package the kernel only after building the matching vendor mkimage for boot.scr.
 cd "$ROOT"
 # shellcheck source=platforms/rockchip/stage-kernel.sh
 source "$ROOT/$SOC_DIR/stage-kernel.sh"

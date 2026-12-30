@@ -63,8 +63,8 @@ jobs:
         run: |
           make packages
           # The next target checks cached inputs and SHA-256 before reuse.
-          # Keep the pinned U-Boot sources for the sandbox boot test.
-          rm -rf build/{firefly-kernel-obj,firefly-kernel-rootfs,firefly-u-boot-obj,sources/kernel-firefly-rk356x-vendor}
+          # Keep the ZERO 3 U-Boot sources for its sandbox boot test.
+          rm -rf build/{firefly-kernel-obj,firefly-kernel-rootfs,sources/{kernel,u-boot}-firefly-rk356x-vendor}
           rm -rf build/{kernel-obj,kernel-rootfs,u-boot-obj,sources/linux-rockchip,sources/rkbin}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

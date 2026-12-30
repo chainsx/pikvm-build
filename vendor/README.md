@@ -9,7 +9,7 @@
 | ZERO 3E | [linux-rockchip · pikvm-rk-6.1-rkr7.2](https://github.com/chainsx/linux-rockchip/tree/pikvm-rk-6.1-rkr7.2) | `KERNEL_REF` |
 | ZERO 3E | [u-boot-rk356x · pikvm/v2025.10](https://github.com/chainsx/u-boot-rk356x/tree/pikvm/v2025.10) | `UBOOT_REF` |
 | Station P2 | [kernel-firefly-rk356x-vendor · pikvm/station-p2-5.10](https://github.com/chainsx/kernel-firefly-rk356x-vendor/tree/pikvm/station-p2-5.10) | `FIREFLY_KERNEL_REF` |
-| Station P2 | [u-boot-rk356x · pikvm/v2025.10](https://github.com/chainsx/u-boot-rk356x/tree/pikvm/v2025.10) | `FIREFLY_UBOOT_REF` |
+| Station P2 | [u-boot-firefly-rk356x-vendor · pikvm/station-p2-2017.09](https://github.com/chainsx/u-boot-firefly-rk356x-vendor/tree/pikvm/station-p2-2017.09) | `FIREFLY_UBOOT_REF` |
 | Both | [rockchip-linux/rkbin](https://github.com/rockchip-linux/rkbin) | `RKBIN_REF` |
 
 Push firmware changes to the corresponding kernel or U-Boot repository, then update the full commit IDs here.
