@@ -17,7 +17,23 @@ permissions:
   contents: read
 
 jobs:
+  # Both boards use the same archive lock. Populate the cache before either
+  # kernel build so a later failure doesn't discard the downloaded packages.
+  archives:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/downloads/arch
+          key: arch-arm64-${{ hashFiles('config/arch-packages.lock') }}
+      - name: Fetch and check locked Arch ARM and PiKVM archives
+        run: make fetch-arch
+
   image:
+    needs: archives
     # The kernel, U-Boot and image are built natively on an arm64 worker.
     strategy:
       fail-fast: false
@@ -39,10 +55,10 @@ jobs:
           scripts/test-locks.sh
           scripts/test-tags.sh
       - name: Restore locked Arch ARM and PiKVM archives
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/downloads/arch
-          key: ${{ matrix.board }}-arch-${{ hashFiles('config/arch-packages.lock') }}
+          key: arch-arm64-${{ hashFiles('config/arch-packages.lock') }}
       - name: Build pinned firmware and pacman packages
         run: |
           make packages

@@ -91,10 +91,18 @@ def bundled_files(package):
     # The image builder verifies the detached signatures. Check the inputs
     # here as well, so check-locks/verify cannot pass on a warm cache alone.
     _, repo, digest, filename = package
-    if (repo != 'pikvm' or os.environ.get('UPDATE_LOCK') == '1'
-            or filename.rsplit('-', 3)[0] not in {'kvmd', 'janus-gateway-pikvm', 'ustreamer'}):
+    if repo == 'pikvm':
+        if (os.environ.get('UPDATE_LOCK') == '1'
+                or filename.rsplit('-', 3)[0] not in {'kvmd', 'janus-gateway-pikvm', 'ustreamer'}):
+            return None
+        directory = Path('vendor/pikvm')
+    else:
+        # Rolling Arch ARM mirrors drop old releases. Only use a saved pair
+        # for the exact repository and filename selected by the lock.
+        directory = Path('vendor/arch') / repo
+    files = [directory / (filename + suffix) for suffix in ('', '.sig')]
+    if repo != 'pikvm' and not any(os.path.lexists(path) for path in files):
         return None
-    files = [Path('vendor/pikvm') / (filename + suffix) for suffix in ('', '.sig')]
     for path in files:
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError(f'Missing or invalid bundled file: {path}')
@@ -154,4 +162,5 @@ if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f'{error}\nCheck the lock and restore the exact archive and signature in vendor/pikvm/ or build/downloads/arch/.')
+        sys.exit(f'{error}\nCheck the lock and restore the exact archive and signature in '
+                 'vendor/arch/<repo>/, vendor/pikvm/ or build/downloads/arch/<repo>/.')

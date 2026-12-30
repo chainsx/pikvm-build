@@ -41,6 +41,26 @@ printf 'locked' > "$file"
 rm "$file.sig"
 reject packages.lock 'missing signature'
 
+# A rolling mirror has retired this Arch release. The exact saved package
+# and signature must work offline, and a cache hit must not mask damage.
+saved=vendor/arch/extra/$archive
+mkdir -p vendor/arch/extra build/downloads/arch/extra
+sed 's/ pikvm / extra /' packages.lock > retired.lock
+reject "$check" --fetch retired.lock
+printf 'locked' > "$saved"
+printf 'detached' > "$saved.sig"
+env -u ARCH_DIST_REPO_URL "$check" --fetch retired.lock
+cmp "$saved" "build/arch-context/repo/extra/$archive"
+cmp "$saved.sig" "build/arch-context/repo/extra/$archive.sig"
+cp "$saved" "$saved.sig" build/downloads/arch/extra/
+mv "$saved.sig" "$saved.sig.missing"
+reject "$check" --fetch retired.lock
+mv "$saved.sig.missing" "$saved.sig"
+printf 'changed' > "$saved"
+reject "$check" --fetch retired.lock
+rm "$saved"
+reject "$check" --fetch retired.lock
+
 # Official inputs for the private adapters must survive a missing mirror,
 # and cache contents must not hide a corrupted vendored copy.
 mkdir -p vendor/pikvm

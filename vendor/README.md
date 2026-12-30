@@ -21,6 +21,7 @@ Use a separate worktree for development. The build scripts manage `build/sources
 | --- | --- |
 | `sources/` | Upstream release archives for LT6911C, MPP, v4l-utils, libv4l-rkmpp and uStreamer |
 | `build/` | Source snapshots of pi-builder and linux-profile |
+| `arch/<repo>/` | Locked Arch Linux ARM packages removed from rolling mirrors, with their original `.sig` files |
 | `pikvm/` | Official kvmd, Janus and uStreamer packages and signatures |
 | `firmware/` | [Station P2 early boot device tree and AP6275S firmware](https://github.com/chainsx/build/tree/1de0add3112ca869cb5b23cf4c6cfd409f183285/packages/blobs), verified against [blobs.sha256](../boards/station-p2-rk628d/blobs.sha256) |
 
