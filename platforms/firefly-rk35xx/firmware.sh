@@ -36,7 +36,7 @@ kmake() {
   make -C "$KERNEL_SOURCE_DIR" O="$KERNEL_OBJ_DIR" ARCH=arm64 LOCALVERSION= "$@"
 }
 kmake olddefconfig
-for option in SERIAL_8250_CONSOLE SERIAL_8250_DW MMC_DW_ROCKCHIP EXT4_FS EFI_PARTITION \
+for option in SERIAL_EARLYCON SERIAL_8250_CONSOLE SERIAL_8250_DW MMC_BLOCK MMC_DW_ROCKCHIP EXT4_FS EFI_PARTITION \
     USB_DWC3_DUAL_ROLE USB_CONFIGFS_F_HID USB_CONFIGFS_MASS_STORAGE VIDEO_ROCKCHIP_CIF \
     VIDEO_RK628_CSI VIDEO_V4L2_SUBDEV_API PHY_ROCKCHIP_CSI2_DPHY DMABUF_HEAPS_CMA \
     ROCKCHIP_MPP_SERVICE ROCKCHIP_MPP_RKVENC ROCKCHIP_MPP_VEPU2; do
@@ -61,8 +61,13 @@ export SOURCE_DATE_EPOCH
 install -m644 "$RKBIN_SOURCE_DIR/$BL31_BLOB" bl31.elf
 install -m644 "$RKBIN_SOURCE_DIR/$BL32_BLOB" tee.bin
 make "$BOOTCONFIG"
-for option in HUSH_PARSER CMD_MMC CMD_PART CMD_PXE CMD_BOOTI CMD_FAT EFI_PARTITION SPL_ATF; do
-  grep -Fxq "CONFIG_$option=y" .config
+for option in HUSH_PARSER CMD_ECHO CMD_MMC CMD_PART CMD_PXE CMD_BOOTI CMD_FAT EFI_PARTITION \
+    PARTITION_UUIDS SPL_ATF SYS_MMCSD_RAW_MODE_U_BOOT_USE_SECTOR; do
+  grep -Fxq "CONFIG_$option=y" .config || { echo "Missing CONFIG_$option" >&2; exit 1; }
+done
+# The SD image has two fixed FIT slots and no vendor uboot or misc partition.
+for option in SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION SPL_AB SILENT_CONSOLE CONSOLE_DISABLE_CLI; do
+  grep -Fxq "# CONFIG_$option is not set" .config || { echo "Unexpected CONFIG_$option" >&2; exit 1; }
 done
 grep -Fxq 'CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH="rk-kernel.dtb"' .config
 make -j"$JOBS" spl/u-boot-spl.bin u-boot.dtb u-boot-nodtb.bin

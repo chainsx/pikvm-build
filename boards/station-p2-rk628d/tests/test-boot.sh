@@ -17,7 +17,19 @@ import subprocess
 
 loader = Path('loader').read_bytes()
 base, slot = 8 * 1024**2 - 64 * 512, 4 * 1024**2
-assert loader.startswith(b'RKNS') and b'U-Boot SPL 2017.09' in loader[:base]
+assert loader.startswith(b'RKNS')
+assert hashlib.sha256(loader[:1536]).digest() == loader[1536:1568], 'RKNS header'
+# RK3568 IDB entries store the start and length in sectors, followed by a hash.
+end = 2048
+for i, name in enumerate(['DDR', 'SPL']):
+    entry = 0x78 + i * 88
+    off = int.from_bytes(loader[entry:entry+2], 'little') * 512
+    size = int.from_bytes(loader[entry+2:entry+4], 'little') * 512
+    assert off == end and size and off + size <= base, name
+    end = off + size
+    assert hashlib.sha256(loader[off:end]).digest() == loader[entry+24:entry+56], name
+    if name == 'SPL':
+        assert b'U-Boot SPL 2017.09' in loader[off:end]
 fit = loader[base:base+slot]
 assert fit[:4] == bytes.fromhex('d00dfeed') and fit == loader[base+slot:base+2*slot]
 Path('fit').write_bytes(fit)
@@ -40,9 +52,19 @@ for name in ['atf-1', 'fdt', *loadables]:
     assert prop(node + '/hash', 'algo') == 'sha256'
     digest = bytes(map(int, prop(node + '/hash', 'value', 'bu').split()))
     assert hashlib.sha256(data).digest() == digest, name
+    if name == 'fdt':
+        Path('control.dtb').write_bytes(data)
+        assert subprocess.check_output(['fdtget', 'control.dtb', '/aliases', 'mmc1'],
+                                       text=True).strip() == '/dwmmc@fe2b0000'
     if name == 'uboot':
-        assert b'pxefile_addr_r=0x07000000\0' in data and b'bootdelay=0\0' in data
+        assert b'bootdelay=2\0' in data
+        assert b'kernel_addr_r=0x02000000\0' in data
+        assert b'pxefile_addr_r=0x07000000\0' in data
+        assert b'fdt_addr_r=0x08300000\0' in data
         assert (b'bootcmd=mmc dev 1 && part uuid mmc 1:3 rootuuid && '
+                b'setenv devtype mmc && setenv devnum 1 && '
+                b'setenv fdt_addr_r 0x08000000 && '
+                b'echo PiKVM Station P2 SD root PARTUUID=${rootuuid} && '
                 b'sysboot mmc 1:1 fat ${pxefile_addr_r} /extlinux/extlinux.conf\0') in data
-print('Verified SD SPL, redundant FITs, BL31/BL32, U-Boot, control FDT and extlinux bootcmd')
+print('Verified DDR, SPL, redundant FITs, BL31/BL32, U-Boot, control FDT and extlinux bootcmd')
 PY

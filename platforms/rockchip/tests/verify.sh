@@ -19,7 +19,6 @@ for label in PIBOOT PIROOT PIPST PIMSD; do grep -q "^LABEL=$label " /etc/fstab; 
 grep -Fxq FIRST_BOOT=1 /boot/pikvm.txt
 grep -Fq 'console=tty1 console=ttyS2,1500000n8' /boot/cmdline.txt
 echo "$(awk '$2=="u-boot-rockchip.bin" {print $1}' firmware.sha256)  $loader" | sha256sum -c -
-grep -azFxq 'bootdelay=0' "$loader"
 for unit in serial-getty@ttyS2 kvmd-bootconfig kvmd-otg kvmd kvmd-media kvmd-nginx kvmd-janus-static kvmd-pst systemd-networkd systemd-timesyncd; do
   systemctl is-enabled --quiet "$unit.service"
 done

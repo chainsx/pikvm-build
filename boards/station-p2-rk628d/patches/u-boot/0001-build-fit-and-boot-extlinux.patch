@@ -8,23 +8,57 @@ index 301bd15..c0db739 100755
  #
  # Copyright (C) 2020 Rockchip Electronics Co., Ltd
  #
+diff --git a/configs/firefly-rk356x_defconfig b/configs/firefly-rk356x_defconfig
+index 737c58f..f3b84b7 100644
+--- a/configs/firefly-rk356x_defconfig
++++ b/configs/firefly-rk356x_defconfig
+@@ -28,7 +28,7 @@ CONFIG_SPL_FIT_IMAGE_POST_PROCESS=y
+ CONFIG_SPL_FIT_HW_CRYPTO=y
+ # CONFIG_SPL_SYS_DCACHE_OFF is not set
+ CONFIG_SPL_FIT_IMAGE_KB=4096
+-CONFIG_BOOTDELAY=0
++CONFIG_BOOTDELAY=2
+ CONFIG_SYS_CONSOLE_INFO_QUIET=y
+ # CONFIG_DISPLAY_CPUINFO is not set
+ CONFIG_ANDROID_BOOTLOADER=y
+@@ -39,14 +39,14 @@ CONFIG_SPL_BOARD_INIT=y
+ # CONFIG_SPL_RAW_IMAGE_SUPPORT is not set
+ # CONFIG_SPL_LEGACY_IMAGE_SUPPORT is not set
+ CONFIG_SPL_SEPARATE_BSS=y
+-CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION=y
++# CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION is not set
+ CONFIG_SPL_SHA256_SUPPORT=y
+ CONFIG_SPL_CRYPTO_SUPPORT=y
+ CONFIG_SPL_HASH_SUPPORT=y
+ CONFIG_SPL_MTD_SUPPORT=y
+ CONFIG_SPL_ATF=y
+ CONFIG_SPL_ATF_NO_PLATFORM_PARAM=y
+-CONFIG_SPL_AB=y
++# CONFIG_SPL_AB is not set
+ CONFIG_FASTBOOT_BUF_ADDR=0xc00800
+ CONFIG_FASTBOOT_BUF_SIZE=0x04000000
+ CONFIG_FASTBOOT_FLASH=y
 diff --git a/include/configs/evb_rk3568.h b/include/configs/evb_rk3568.h
-index f7318c3..b4406c7 100644
+index f7318c3..136488a 100644
 --- a/include/configs/evb_rk3568.h
 +++ b/include/configs/evb_rk3568.h
-@@ -20,7 +20,9 @@
+@@ -20,7 +20,13 @@
  #define CONFIG_SYS_MMC_ENV_DEV		0
  
++/* Keep the live rk-kernel.dtb at 0x08300000 intact while sysboot loads Linux. */
  #undef CONFIG_BOOTCOMMAND
 -#define CONFIG_BOOTCOMMAND RKIMG_BOOTCOMMAND
 +#define CONFIG_BOOTCOMMAND \
 +	"mmc dev 1 && part uuid mmc 1:3 rootuuid && " \
++	"setenv devtype mmc && setenv devnum 1 && " \
++	"setenv fdt_addr_r 0x08000000 && " \
++	"echo PiKVM Station P2 SD root PARTUUID=${rootuuid} && " \
 +	"sysboot mmc 1:1 fat ${pxefile_addr_r} /extlinux/extlinux.conf"
  
  #ifdef CONFIG_USB_FUNCTION_DFU
  #define CONFIG_SET_DFU_ALT_INFO
 diff --git a/include/configs/rk3568_common.h b/include/configs/rk3568_common.h
-index d963e3a..8d7a394 100644
+index d963e3a..bbb3a2f 100644
 --- a/include/configs/rk3568_common.h
 +++ b/include/configs/rk3568_common.h
 @@ -80,7 +80,7 @@
@@ -34,5 +68,6 @@ index d963e3a..8d7a394 100644
 -	"pxefile_addr_r=0x00e00000\0" \
 +	"pxefile_addr_r=0x07000000\0" \
  	"fdt_addr_r=0x08300000\0" \
- 	"kernel_addr_r=0x00280000\0" \
+-	"kernel_addr_r=0x00280000\0" \
++	"kernel_addr_r=0x02000000\0" \
  	"kernel_addr_c=0x04080000\0" \

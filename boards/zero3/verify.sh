@@ -24,6 +24,7 @@ done
 [[ $(od -An -tu8 -j8 -N8 /tmp/Image) -eq 0 ]]
 (( $(od -An -tu8 -j24 -N8 /tmp/Image) & 8 ))
 rm /tmp/Image
+grep -azFxq 'bootdelay=0' "${loader:?}"
 grep -aFq "U-Boot SPL $UBOOT_VERSION-pikvm" "${loader:?}"
 grep -aFq "U-Boot $UBOOT_VERSION-pikvm" "${loader:?}"
 grep -aFq 'mmc dev 1 && load mmc 1:1 ${scriptaddr} boot.scr' "${loader:?}"
