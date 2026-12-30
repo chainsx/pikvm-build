@@ -1,0 +1,11 @@
+[Match]
+Name=eth1
+
+[Network]
+DHCP=yes
+DNSSEC=no
+
+[DHCPv4]
+ClientIdentifier=mac
+# Prefer eth0 (metric 10) when both ports receive an IPv4 default route.
+RouteMetric=20

@@ -2,6 +2,14 @@
 kernel=$(cat kernel-release)
 source /soc-tests/verify.sh
 [[ $kernel == "$FIREFLY_KERNEL_VERSION-firefly-rk35xx" ]]
+for port in eth0 eth1; do
+  profile="/etc/systemd/network/$port.network"
+  grep -Fxq "Name=$port" "$profile"
+  grep -Fxq 'DHCP=yes' "$profile"
+  grep -Fxq 'ClientIdentifier=mac' "$profile"
+done
+grep -Fxq 'RouteMetric=10' /etc/systemd/network/eth0.network
+grep -Fxq 'RouteMetric=20' /etc/systemd/network/eth1.network
 pacman -Qo /boot/{Image,rk-kernel.dtb,boot.cmd,boot.scr,bootEnv.txt} "/boot/dtb/$BOOT_FDT_FILE" \
   /usr/lib/firmware/ap6275s/{config.txt,nvram_ap6275s.txt,clm_bcm43752a2_ag.blob,fw_bcm43752a2_ag.bin}
 [[ ! -e /boot/extlinux/extlinux.conf && ! -e /boot/overlay-user ]]
@@ -34,7 +42,11 @@ grep -aFq "${FIREFLY_KERNEL_REF:0:12}/" /boot/Image
 grep -aFq 'rockchip,rk628-csi-v4l2' /boot/Image
 grep -aFq 'pikvm,rk628' /boot/Image
 grep -Fq 'stream_cif_mipi_id0' /usr/lib/udev/rules.d/99-kvmd.rules
+grep -Fq 'KERNEL=="fcc00000.dwc3", ATTR{power/control}="on"' /usr/lib/udev/rules.d/99-kvmd.rules
+udevadm verify /usr/lib/udev/rules.d/99-kvmd.rules
 grep -Fxq 'kernel/drivers/media/i2c/rk628/rk628-csi.ko' "/usr/lib/modules/$kernel/modules.builtin"
 for mod in libcomposite usb_f_hid usb_f_mass_storage nbd bcmdhd; do
   [[ $(modinfo -k "$kernel" -F vermagic "$mod") == "$kernel "* ]]
 done
+# kvmd-otg chowns this configfs attribute before it binds any HID or MSD function.
+grep -azFxq forced_eject "$(modinfo -k "$kernel" -n usb_f_mass_storage)"

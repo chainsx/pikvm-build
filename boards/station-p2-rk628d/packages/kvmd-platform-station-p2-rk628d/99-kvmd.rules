@@ -1,6 +1,9 @@
 # RKCIF creates stream_cif_mipi_id0 video nodes for the RK628D graph.
 # Keep the PiKVM name stable even when another V4L2 node appears first.
 KERNEL=="video[0-9]*", SUBSYSTEM=="video4linux", ATTR{name}=="stream_cif_mipi_id0", GROUP="kvmd", SYMLINK+="kvmd-video", TAG+="systemd"
+# The vendor OTG controller can autosuspend before a host enumerates the gadget.
+# Keep only the device-facing DWC3 awake, not the separate USB host controller.
+ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="fcc00000.dwc3", ATTR{power/control}="on"
 KERNEL=="hidg0", GROUP="kvmd", SYMLINK+="kvmd-hid-keyboard"
 KERNEL=="hidg1", GROUP="kvmd", SYMLINK+="kvmd-hid-mouse"
 KERNEL=="hidg2", GROUP="kvmd", SYMLINK+="kvmd-hid-mouse-alt"

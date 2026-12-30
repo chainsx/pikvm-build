@@ -21,7 +21,9 @@ Run `sha256sum -c *-[0-9]*.img.xz.sha256` in the image directory. Once the check
 
 ## 3. Sign in and change passwords
 
-Find the board's IP address in your router's DHCP leases. Open `https://<board-ip>/` and sign in with `admin` / `admin`.
+Find the board's IP address in your router's DHCP leases. On the Station P2, either Ethernet port can obtain a DHCP lease. If both provide an IPv4 default route, `eth0` takes priority over `eth1`.
+
+Open `https://<board-ip>/` and sign in with `admin` / `admin`.
 
 Connect over SSH with `root` / `root`. Run these commands to change the system and web passwords, then restore read-only mode.
 
@@ -37,6 +39,8 @@ IPMI has a separate password. Change its default credentials of `admin` / `admin
 ## Troubleshooting
 
 - **No video** — Check the HDMI connection, set the target computer to 1080p60 and wait for the signal to lock. Use Ethernet and WebRTC for low latency.
+- **Station P2 capture** — With the KVM page open, run `v4l2-ctl -d /dev/kvmd-video --query-dv-timings` over SSH. This checks the live HDMI input; `--get-dv-timings` can show a cached mode after signal loss.
+- **Station P2 keyboard, mouse or virtual media missing** — Check `systemctl status kvmd-otg` and `cat /sys/class/udc/*/state`. With the target awake and connected, expect `configured`. An active service alone does not confirm USB enumeration.
 - **Boot issues** — Set the serial console to `1500000 8N1` with flow control off.
 - **Station P2** — Look for `PiKVM: Station P2 boot script` and a non-empty `root=PARTUUID=` in the serial log. The script reads partition 3 on the boot device (SD or eMMC). After cloning to eMMC, remove the identical SD card before booting to avoid duplicate partition IDs.
 - **Station P2 boot settings** — Edit `bootEnv.txt` on the first partition. Use the supplied Firefly `boot.scr`, not one built with mainline `mkimage`. If a resident U-Boot finds an old `extlinux/extlinux.conf` first, back up and rename that file so it can find `boot.scr`.

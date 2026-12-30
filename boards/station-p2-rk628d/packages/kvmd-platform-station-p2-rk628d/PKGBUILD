@@ -11,6 +11,6 @@ source=(platform modules-load.conf 99-kvmd.rules)
 sha256sums=(
   0abf0a5f52740371c75f3da7069140484e3a45b4800bdacc4854b252a3c569eb
   018c86de019dff10435db2d3c360dd0d847a19e6d4d4b3ed4b42b4c876a425ba
-  392134c491bdb69ef7ed41c101159e231411c21c8ba2965e94c2e21a65688ca9
+  4ed43bb2cc9209b360e63393eb933d9ea9adc520bf8642a5412f41f95ac323f2
 )
 source "$startdir/../platform.inc"

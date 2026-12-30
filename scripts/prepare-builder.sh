@@ -12,6 +12,9 @@ rm -rf .pi-builder/stages
 tar -xzf "$archive" -C .pi-builder
 git -C .pi-builder apply "$PWD"/patches/pi-builder/*.patch
 cp -a stages/arch/. .pi-builder/stages/arch/
+if [[ -d $BOARD_DIR/network ]]; then
+  install -m644 -t .pi-builder/stages/arch/os "$BOARD_DIR"/network/*.network
+fi
 
 # Do not fall back to the upstream rolling "latest" tarball, even when
 # reusing a previous pi-builder checkout.
