@@ -40,6 +40,8 @@ IPMI has a separate password. Change its default credentials of `admin` / `admin
 
 - **No video** — Check the HDMI connection, set the target computer to 1080p60 and wait for the signal to lock. Use Ethernet and WebRTC for low latency.
 - **Station P2 capture** — With the KVM page open, run `v4l2-ctl -d /dev/kvmd-video --query-dv-timings` over SSH. This checks the live HDMI input; `--get-dv-timings` can show a cached mode after signal loss.
+- **Station P2 colours** — To check the capture path, close all KVM viewers and wait for uStreamer to exit. Run [pattern.py](tools/latency/pattern.py) on the HDMI source with full-range RGB output and [test-capture.py](boards/station-p2-rk628d/tests/test-capture.py) on the P2 while the pattern is visible. It checks packed YUYV and neutral greys without saving frames.
+- **Station P2 SD speed** — Check `journalctl -kb | grep -E 'fe2b0000.dwmmc|SDXC|SDHC|tuning execution'`. A compatible UHS-I card should tune on the SD controller (`fe2b0000`); successful tuning on the Wi-Fi controller alone does not verify the SD card.
 - **Station P2 keyboard, mouse or virtual media missing** — Check `systemctl status kvmd-otg` and `cat /sys/class/udc/*/state`. With the target awake and connected, expect `configured`. An active service alone does not confirm USB enumeration.
 - **Boot issues** — Set the serial console to `1500000 8N1` with flow control off.
 - **Station P2** — Look for `PiKVM: Station P2 boot script` and a non-empty `root=PARTUUID=` in the serial log. The script reads partition 3 on the boot device (SD or eMMC). After cloning to eMMC, remove the identical SD card before booting to avoid duplicate partition IDs.

@@ -119,7 +119,7 @@ krb5 1.22.5-1
 kvmd 4.249-1
 kvmd-fan 0.33-1
 kvmd-lowlatency 4.249-4
-kvmd-platform-station-p2-rk628d 1.0-5
+kvmd-platform-station-p2-rk628d 1.0-7
 kvmd-webterm 0.53-1
 lcms2 2.20-1
 ldb 2:4.25.4-1
@@ -221,7 +221,7 @@ libyaml 0.2.5-3
 libyuv r2921+644251f25-1
 licenses 20240728-1
 linux-api-headers 7.4-1
-linux-firefly-rk35xx 5.10.198-5
+linux-firefly-rk35xx 5.10.198-7
 linux-firmware 20261224-1
 linux-firmware-amd 20261224-1
 linux-firmware-amdgpu 20261224-1

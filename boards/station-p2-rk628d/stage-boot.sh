@@ -8,6 +8,16 @@ bridge=/i2c@fe5d0000/rk628_csi_v4l2@50
 [[ $(fdtget -t s "$dtb" /rkisp-vir0 status) == disabled ]]
 [[ $(fdtget -t s "$dtb" /usbdrd/dwc3@fcc00000 dr_mode) == otg ]]
 fdtget "$dtb" /rkcif_mipi_lvds pikvm,rk628
+fdtget "$dtb" "$bridge" rockchip,rgb-to-yuv-full-range
+fdtget "$dtb" "$bridge" rockchip,low-latency
+# Keep SDR104 and verify that CMD11 is ordered after the VCCIO3 notifier.
+sd=/dwmmc@fe2b0000
+iod=/syscon@fdc20000/io-domains
+fdtget "$dtb" "$sd" sd-uhs-sdr104
+[[ $(fdtget "$dtb" "$sd" max-frequency) == 150000000 ]]
+[[ $(fdtget "$dtb" "$iod" status) == okay ]]
+[[ $(fdtget "$dtb" "$sd" rockchip,io-domain) == "$(fdtget "$dtb" "$iod" phandle)" ]]
+[[ $(fdtget "$dtb" "$sd" vqmmc-supply) == "$(fdtget "$dtb" "$iod" vccio3-supply)" ]]
 for node in /serial@fe660000 /dwmmc@fe2b0000 /i2c@fe5d0000 /csi2-dphy0 /mipi-csi2 \
     /rkcif_mipi_lvds /rkcif@fdfe0000 /mpp-srv /rkvenc@fdf40000 /vepu@fdee0000 \
     /usbdrd /usbdrd/dwc3@fcc00000; do
