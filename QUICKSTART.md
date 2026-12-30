@@ -1,26 +1,29 @@
-# PiKVM 快速上手
+# PiKVM quick start
 
-## 1. 下载并烧录
+## 1. Download and flash
 
-从 [Build PiKVM](https://github.com/chainsx/pikvm-build/actions/workflows/build.yml) 的成功记录中下载对应镜像并解压 ZIP，也可[自行构建](README.md#构建镜像)。
+Download the artifact for your board from a successful [Build PiKVM](https://github.com/chainsx/pikvm-build/actions/workflows/build.yml) run and extract the ZIP, or [build your own image](README.md#build-an-image).
 
-| 板卡 | 下载文件 |
+| Board | Artifact |
 | --- | --- |
 | Radxa ZERO 3E + LT6911C | `pikvm-zero3-image` |
 | Firefly Station P2 + RK628D | `pikvm-station-p2-rk628d-image` |
 
-在镜像目录运行 `sha256sum -c *-[0-9]*.img.xz.sha256`。校验通过后，将 `.img.xz` 解压为 `.img`，写入 **8 GB 或更大的 microSD 卡**。**烧录会清空整张卡，请先备份配置和虚拟介质。**
+**Flashing erases the entire card. Back up your settings and virtual media first.**
 
-## 2. 接线并启动
+Run `sha256sum -c *-[0-9]*.img.xz.sha256` in the image directory. Once the checksum passes, decompress the `.img.xz` file and flash the resulting `.img` to a microSD card of at least 8 GB.
 
-1. 断电插卡。ZERO 3E 需用排线将 LT6911C 接到 CSI 接口。
-2. 将被控电脑的 HDMI 输出接到采集端的 HDMI 输入，用 USB 数据线连接电脑与板卡的 OTG 口。
-3. 接入启用 DHCP 的可信有线网络，再上电。首次启动会生成密钥和证书，并将虚拟介质分区 `PIMSD` 扩展到剩余空间。请勿断电。
+## 2. Connect and power on
 
-## 3. 登录并改密
+1. With the board powered off, insert the card. On the ZERO 3E, connect the LT6911C to the CSI port with a ribbon cable.
+2. Connect the target computer's HDMI output to the capture device's HDMI input. Use a USB data cable to connect the computer to the board's OTG port.
+3. Connect the board to a trusted Ethernet network with DHCP, then power it on. Keep power connected while PiKVM generates keys and certificates and expands the `PIMSD` virtual media partition to fill the remaining space.
 
-在路由器的 DHCP 列表中查找板卡 IP。浏览器打开 `https://板卡IP/`，用 `admin/admin` 登录。
-通过 SSH 用 `root/root` 登录，依次修改系统和 Web 密码，再恢复只读模式。
+## 3. Sign in and change passwords
+
+Find the board's IP address in your router's DHCP leases. Open `https://<board-ip>/` and sign in with `admin` / `admin`.
+
+Connect over SSH with `root` / `root`. Run these commands to change the system and web passwords, then restore read-only mode.
 
 ```sh
 rw
@@ -29,9 +32,9 @@ kvmd-htpasswd set admin
 ro
 ```
 
-IPMI 默认也使用 `admin/admin`，启用前需单独改密。
+IPMI has a separate password. Change its default credentials of `admin` / `admin` before enabling it.
 
-## 常见问题
+## Troubleshooting
 
-- **无画面**：确认 HDMI 接入采集端，先将被控电脑设为 1080p60，等待信号锁定。低延迟优先使用有线网络和 WebRTC。
-- **启动异常**：串口使用 `1500000 8N1`，关闭流控。ZERO 3E 可在 `/boot/bootEnv.txt` 中设置 `verbosity=7` 查看详细日志。若 microSD 不稳定，可添加 `sd_safe=1` 降速。
+- **No video** — Check the HDMI connection, set the target computer to 1080p60 and wait for the signal to lock. Use Ethernet and WebRTC for low latency.
+- **Boot issues** — Set the serial console to `1500000 8N1` with flow control off. On the ZERO 3E, set `verbosity=7` in `/boot/bootEnv.txt` for detailed logs. If the microSD card is unstable, add `sd_safe=1` to lower its speed.

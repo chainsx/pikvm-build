@@ -1,26 +1,26 @@
-# 添加板卡
+# Add a board
 
-参照 [zero3](zero3/) 或 [station-p2-rk628d](station-p2-rk628d/) 创建 `boards/<id>/`。板卡 ID 使用小写字母、数字、连字符或下划线。
+Create `boards/<id>/` using [zero3](zero3/) or [station-p2-rk628d](station-p2-rk628d/) as a template. Use lowercase letters, digits, hyphens and underscores in the board ID.
 
-| 文件 | 用途 |
+| Files | Purpose |
 | --- | --- |
-| `board.env` | 声明 SOC、FAMILY、架构和引导参数，使用 Make 与 Bash 通用的字面量 |
-| `disk.conf` | 定义分区和挂载点，起点须与板级包的 `_pst_mib`、`_root_mib` 一致 |
-| `boot/`、`stage-boot.sh` | 提供启动配置，安装引导文件并检查设备树 |
-| `packages/`、`installed.lock` | 保存板级配方和完整安装清单 |
-| `verify.sh`、`tests/` | 检查根文件系统、启动文件和扩容流程 |
+| `board.env` | Define `SOC`, `FAMILY`, architecture and boot parameters using literal values that both Make and Bash can read |
+| `disk.conf` | Define partitions and mount points. Match the partition offsets to `_pst_mib` and `_root_mib` in the board package |
+| `boot/`, `stage-boot.sh` | Configure boot, install boot files and check the device tree |
+| `packages/`, `installed.lock` | Store board-specific recipes and the full list of installed packages |
+| `verify.sh`, `tests/` | Check the root filesystem, boot files and partition expansion |
 
-`platforms/<soc>/` 存放共用配方，`platforms/<family>/` 定义 BSP 源码、固件构建和打包顺序。
-`BOOT_SECTOR` 以 512 字节为单位。设置 `BOOT_SANDBOX=1` 后，启动测试从标准输入读取 U-Boot 源码归档。
+Shared recipes live in `platforms/<soc>/`. Define BSP sources, firmware builds and package order in `platforms/<family>/`.
+Specify `BOOT_SECTOR` in 512-byte sectors. With `BOOT_SANDBOX=1`, the boot test reads the U-Boot source archive from standard input.
 
-公共、SOC、FAMILY 和板级配方的包名须唯一。新增依赖时同步更新板级清单和公共依赖锁。
+Package names must be unique across common, SoC, family and board recipes. When adding dependencies, update the board manifest and shared dependency lock.
 
 ```sh
 ./print_targets.py
-export BOARD=zero3  # 替换为新板卡 ID
+export BOARD=zero3  # Replace with the new board ID
 make check-locks
 make image TEST_BOOT=1 TEST_GROW=1
 make verify
 ```
 
-将新板卡加入 [GitHub Actions](../.github/workflows/build.yml) 的 `matrix.board`。
+Add the board ID to `matrix.board` in the [GitHub Actions workflow](../.github/workflows/build.yml).
