@@ -5,7 +5,19 @@ cd "$(mktemp -d)"
 if [[ $# == 0 ]]; then
   dd if=/image of=loader bs=512 skip=64 count=$((32768-64)) status=none
   dd if=/image of=boot.fat bs=1M skip=16 count=256 status=none
-  fsck.fat -n boot.fat
+  LC_ALL=C fsck.fat -nl boot.fat | tee files
+  for file in boot.cmd boot.scr bootEnv.txt Image rk-kernel.dtb; do
+    grep -Fq "Checking file /$file " files
+  done
+  # A resident distro boot scans extlinux before boot.scr.
+  if grep -Fiq 'Checking file /extlinux/extlinux.conf ' files; then exit 1; fi
+  grep -aFq 'part uuid ${devtype} ${devnum}:3 rootuuid || exit 1' boot.fat
+  grep -aFq 'root=PARTUUID=${rootuuid} ro rootwait rootfstype=ext4' boot.fat
+  read -r start uuid < <(partx --raw --noheadings --nr 3 -o START,UUID /image)
+  [[ $start =~ ^[0-9]+$ && -n $uuid ]]
+  [[ $(blkid -p -O "$((start * 512))" -s LABEL -o value /image) == PIROOT ]]
+  [[ $(blkid -p -O "$((start * 512))" -s TYPE -o value /image) == ext4 ]]
+  echo "Verified boot files and GPT partition 3 (PIROOT, PARTUUID=$uuid)"
 else
   cp "$1" loader
 fi
@@ -54,17 +66,17 @@ for name in ['atf-1', 'fdt', *loadables]:
     assert hashlib.sha256(data).digest() == digest, name
     if name == 'fdt':
         Path('control.dtb').write_bytes(data)
+        assert subprocess.check_output(['fdtget', 'control.dtb', '/aliases', 'mmc0'],
+                                       text=True).strip() == '/sdhci@fe310000'
         assert subprocess.check_output(['fdtget', 'control.dtb', '/aliases', 'mmc1'],
                                        text=True).strip() == '/dwmmc@fe2b0000'
     if name == 'uboot':
         assert b'bootdelay=2\0' in data
         assert b'kernel_addr_r=0x02000000\0' in data
-        assert b'pxefile_addr_r=0x07000000\0' in data
+        assert b'scriptaddr=0x00c00000\0' in data
         assert b'fdt_addr_r=0x08300000\0' in data
-        assert (b'bootcmd=mmc dev 1 && part uuid mmc 1:3 rootuuid && '
-                b'setenv devtype mmc && setenv devnum 1 && '
-                b'setenv fdt_addr_r 0x08000000 && '
-                b'echo PiKVM Station P2 SD root PARTUUID=${rootuuid} && '
-                b'sysboot mmc 1:1 fat ${pxefile_addr_r} /extlinux/extlinux.conf\0') in data
-print('Verified DDR, SPL, redundant FITs, BL31/BL32, U-Boot, control FDT and extlinux bootcmd')
+        assert (b'bootcmd=setenv distro_bootpart 1 && '
+                b'load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} boot.scr && '
+                b'source ${scriptaddr}\0') in data
+print('Verified DDR, SPL, redundant FITs, BL31/BL32, U-Boot, control FDT and boot.scr bootcmd')
 PY

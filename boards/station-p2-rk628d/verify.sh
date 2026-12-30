@@ -2,20 +2,29 @@
 kernel=$(cat kernel-release)
 source /soc-tests/verify.sh
 [[ $kernel == "$FIREFLY_KERNEL_VERSION-firefly-rk35xx" ]]
-pacman -Qo /boot/{Image,rk-kernel.dtb,extlinux/extlinux.conf} "/boot/dtb/$BOOT_FDT_FILE" \
+pacman -Qo /boot/{Image,rk-kernel.dtb,boot.cmd,boot.scr,bootEnv.txt} "/boot/dtb/$BOOT_FDT_FILE" \
   /usr/lib/firmware/ap6275s/{config.txt,nvram_ap6275s.txt,clm_bcm43752a2_ag.blob,fw_bcm43752a2_ag.bin}
-[[ ! -e /boot/boot.scr && ! -e /boot/bootEnv.txt && ! -e /boot/overlay-user ]]
+[[ ! -e /boot/extlinux/extlinux.conf && ! -e /boot/overlay-user ]]
 if pacman -Q lt6911c-dkms 2>/dev/null || grep -q lt6911c /usr/lib/modules-load.d/kvmd.conf; then exit 1; fi
-grep -Fxq '    kernel /Image' /boot/extlinux/extlinux.conf
-grep -Fxq "    fdt /dtb/$BOOT_FDT_FILE" /boot/extlinux/extlinux.conf
-grep -Fq 'root=PARTUUID=${rootuuid} ro rootwait rootfstype=ext4' /boot/extlinux/extlinux.conf
-grep -Fq 'console=tty1 console=ttyS2,1500000n8' /boot/extlinux/extlinux.conf
-grep -Fq 'earlycon=uart8250,mmio32,0xfe660000' /boot/extlinux/extlinux.conf
-grep -Fq 'loglevel=7' /boot/extlinux/extlinux.conf
+grep -Fxq 'serialcon=ttyS2' /boot/bootEnv.txt
+grep -Fxq 'verbosity=7' /boot/bootEnv.txt
+grep -Fq 'extraargs=cma=256M coherent_pool=1m systemd.gpt_auto=0 ' /boot/bootEnv.txt
+grep -Fxq "setenv fdtfile $BOOT_FDT_FILE" /boot/boot.cmd
+grep -Fq 'env import -t -r ${load_addr} ${filesize} || exit 1' /boot/boot.cmd
+grep -Fxq 'part uuid ${devtype} ${devnum}:3 rootuuid || exit 1' /boot/boot.cmd
+grep -Fxq 'test -n "${rootuuid}" || exit 1' /boot/boot.cmd
+grep -Fq 'root=PARTUUID=${rootuuid} ro rootwait rootfstype=ext4' /boot/boot.cmd
+grep -Fq 'earlycon=uart8250,mmio32,0xfe660000 console=tty1 console=${serialcon},1500000n8' /boot/boot.cmd
+grep -Fxq 'setenv kernel_addr_r 0x02000000' /boot/boot.cmd
+grep -Fxq 'setenv fdt_addr_r 0x08000000' /boot/boot.cmd
+grep -Fxq 'booti ${kernel_addr_r} - ${fdt_addr_r}' /boot/boot.cmd
+# Firefly's legacy script image: 64-byte header, length, 0xffffffff, commands.
+[[ $(od -An -tx4 -j68 -N4 /boot/boot.scr) == *ffffffff ]]
+cmp /boot/boot.cmd /boot/boot.scr 0 72
 grep -azFxq 'bootdelay=2' "${loader:?}"
 grep -aFq "U-Boot SPL $FIREFLY_UBOOT_VERSION" "${loader:?}"
-grep -aFq 'sysboot mmc 1:1 fat ${pxefile_addr_r} /extlinux/extlinux.conf' "${loader:?}"
-# The ARM64 Image must boot in place at 0x02000000 and end below pxefile_addr_r.
+grep -aFq 'load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} boot.scr && source ${scriptaddr}' "${loader:?}"
+# The ARM64 Image must boot in place at 0x02000000 and end below the boot environment buffer.
 [[ $(od -An -tx4 -j56 -N4 /boot/Image) == *644d5241 ]]
 [[ $(od -An -tu8 -j8 -N8 /boot/Image) -eq 0 ]]
 (( $(od -An -tu8 -j24 -N8 /boot/Image) & 8 ))

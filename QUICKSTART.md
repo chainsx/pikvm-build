@@ -38,5 +38,6 @@ IPMI has a separate password. Change its default credentials of `admin` / `admin
 
 - **No video** — Check the HDMI connection, set the target computer to 1080p60 and wait for the signal to lock. Use Ethernet and WebRTC for low latency.
 - **Boot issues** — Set the serial console to `1500000 8N1` with flow control off.
-- **Station P2** — Look for `PiKVM Station P2 SD root PARTUUID=` and `Starting kernel`.
+- **Station P2** — Look for `PiKVM: Station P2 boot script` and a non-empty `root=PARTUUID=` in the serial log. The script reads partition 3 on the boot device (SD or eMMC). After cloning to eMMC, remove the identical SD card before booting to avoid duplicate partition IDs.
+- **Station P2 boot settings** — Edit `bootEnv.txt` on the first partition. Use the supplied Firefly `boot.scr`, not one built with mainline `mkimage`. If a resident U-Boot finds an old `extlinux/extlinux.conf` first, back up and rename that file so it can find `boot.scr`.
 - **ZERO 3E** — Set `verbosity=7` in `/boot/bootEnv.txt` for detailed logs. If the microSD card is unstable, add `sd_safe=1` to lower its speed.

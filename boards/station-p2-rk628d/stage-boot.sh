@@ -32,5 +32,9 @@ blobs=$ROOT/vendor/firmware/$BLOBS_REF
 install -m644 "$blobs/rk-kernel/rk-kernel.dtb" "$KERNEL_STAGE_DIR/boot/"
 install -Dm644 -t "$KERNEL_STAGE_DIR/usr/lib/firmware/ap6275s" \
   "$blobs"/bcmdhd/ap6275s/{config.txt,nvram_ap6275s.txt,clm_bcm43752a2_ag.blob,fw_bcm43752a2_ag.bin}
-grep -Fxq "    fdt /dtb/$BOOT_FDT_FILE" "$ROOT/$BOARD_DIR/boot/extlinux.conf"
-install -Dm644 -t "$KERNEL_STAGE_DIR/boot/extlinux" "$ROOT/$BOARD_DIR/boot/extlinux.conf"
+grep -Fxq "setenv fdtfile $BOOT_FDT_FILE" "$ROOT/$BOARD_DIR/boot/boot.cmd"
+install -m644 -t "$KERNEL_STAGE_DIR/boot" "$ROOT/$BOARD_DIR/boot/"{boot.cmd,bootEnv.txt}
+# Firefly's source command expects 0xffffffff, not mainline's 0, to end the
+# script length table. Use the mkimage from the same vendor U-Boot tree.
+"${UBOOT_SOURCE_DIR:?}/tools/mkimage" -A arm64 -T script -C none \
+  -d "$KERNEL_STAGE_DIR/boot/boot.cmd" "$KERNEL_STAGE_DIR/boot/boot.scr"

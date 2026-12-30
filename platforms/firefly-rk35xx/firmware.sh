@@ -36,7 +36,7 @@ kmake() {
   make -C "$KERNEL_SOURCE_DIR" O="$KERNEL_OBJ_DIR" ARCH=arm64 LOCALVERSION= "$@"
 }
 kmake olddefconfig
-for option in SERIAL_EARLYCON SERIAL_8250_CONSOLE SERIAL_8250_DW MMC_BLOCK MMC_DW_ROCKCHIP EXT4_FS EFI_PARTITION \
+for option in SERIAL_EARLYCON SERIAL_8250_CONSOLE SERIAL_8250_DW MMC_BLOCK MMC_DW_ROCKCHIP MMC_SDHCI_OF_DWCMSHC EXT4_FS EFI_PARTITION \
     USB_DWC3_DUAL_ROLE USB_CONFIGFS_F_HID USB_CONFIGFS_MASS_STORAGE VIDEO_ROCKCHIP_CIF \
     VIDEO_RK628_CSI VIDEO_V4L2_SUBDEV_API PHY_ROCKCHIP_CSI2_DPHY DMABUF_HEAPS_CMA \
     ROCKCHIP_MPP_SERVICE ROCKCHIP_MPP_RKVENC ROCKCHIP_MPP_VEPU2; do
@@ -49,8 +49,6 @@ for handler in rk628_csi_probe rk628_csi_query_dv_timings rkcif_{query,g,s}_dv_t
   grep -q " $handler\$" "$KERNEL_OBJ_DIR/System.map"
 done
 kmake INSTALL_MOD_PATH="$KERNEL_STAGE_DIR" INSTALL_MOD_STRIP=1 modules_install
-# shellcheck source=platforms/rockchip/stage-kernel.sh
-source "$ROOT/$SOC_DIR/stage-kernel.sh"
 
 # The vendor FIT generator expects in-tree bl31.elf and tee.bin. Its dependencies
 # are incomplete: build SPL, U-Boot and control DT before generating the FIT.
@@ -61,20 +59,24 @@ export SOURCE_DATE_EPOCH
 install -m644 "$RKBIN_SOURCE_DIR/$BL31_BLOB" bl31.elf
 install -m644 "$RKBIN_SOURCE_DIR/$BL32_BLOB" tee.bin
 make "$BOOTCONFIG"
-for option in HUSH_PARSER CMD_ECHO CMD_MMC CMD_PART CMD_PXE CMD_BOOTI CMD_FAT EFI_PARTITION \
+for option in HUSH_PARSER CMD_ECHO CMD_MMC MMC_SDHCI_ROCKCHIP CMD_PART CMD_SOURCE CMD_IMPORTENV \
+    CMD_FS_GENERIC CMD_BOOTI CMD_FAT EFI_PARTITION \
     PARTITION_UUIDS SPL_ATF SYS_MMCSD_RAW_MODE_U_BOOT_USE_SECTOR; do
   grep -Fxq "CONFIG_$option=y" .config || { echo "Missing CONFIG_$option" >&2; exit 1; }
 done
-# The SD image has two fixed FIT slots and no vendor uboot or misc partition.
+# The disk image has two fixed FIT slots and no vendor uboot or misc partition.
 for option in SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION SPL_AB SILENT_CONSOLE CONSOLE_DISABLE_CLI; do
   grep -Fxq "# CONFIG_$option is not set" .config || { echo "Unexpected CONFIG_$option" >&2; exit 1; }
 done
 grep -Fxq 'CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH="rk-kernel.dtb"' .config
 make -j"$JOBS" spl/u-boot-spl.bin u-boot.dtb u-boot-nodtb.bin
 make -j"$JOBS" u-boot.itb
+grep -Fxq 'CONFIG_IMAGE_FORMAT_LEGACY=y' include/autoconf.mk
 tools/mkimage -n rk3568 -T rksd -d "$RKBIN_SOURCE_DIR/$DDR_BLOB:spl/u-boot-spl.bin" idbloader.img
+[[ $(fdtget u-boot.dtb /aliases mmc0) == /sdhci@fe310000 ]]
 [[ $(fdtget u-boot.dtb /aliases mmc1) == /dwmmc@fe2b0000 ]]
-[[ $(fdtget spl/u-boot-spl.dtb /chosen u-boot,spl-boot-order) == '/dwmmc@fe2b0000 '* ]]
+order=$(fdtget spl/u-boot-spl.dtb /chosen u-boot,spl-boot-order)
+[[ $order == '/dwmmc@fe2b0000 '* && " $order " == *' /sdhci@fe310000 '* ]]
 grep -aFq "U-Boot SPL $FIREFLY_UBOOT_VERSION" idbloader.img
 grep -Fxq 'CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR=0x4000' .config
 grep -Fxq 'CONFIG_SPL_FIT_IMAGE_KB=4096' .config
@@ -88,6 +90,11 @@ for sector in 0x4000 0x6000; do
 done
 "$ROOT/$BOARD_DIR/tests/test-boot.sh" "$PWD/$BOOT_IMAGE"
 install -m644 "$BOOT_IMAGE" "$ARTIFACT_DIR/"
+
+# Package the kernel only after building the matching vendor mkimage for boot.scr.
+cd "$ROOT"
+# shellcheck source=platforms/rockchip/stage-kernel.sh
+source "$ROOT/$SOC_DIR/stage-kernel.sh"
 cd "$ARTIFACT_DIR"
 printf '%s\n' "$FIREFLY_UBOOT_REF" > u-boot-ref
 printf '%s\n' "$FIREFLY_KERNEL_REF" > kernel-ref

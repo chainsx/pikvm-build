@@ -36,13 +36,15 @@ ln -s /proc/self/fd /mnt/dev/fd
 msd=/mnt/var/lib/kvmd/msd
 grow() { chroot /mnt /usr/lib/pikvm/grow-msd; }
 # Compare the actual FAT files with the verified rootfs used to create it.
-if [[ -s /boot/extlinux/extlinux.conf ]]; then
-  for file in Image rk-kernel.dtb extlinux/extlinux.conf "$(awk '/^ *fdt / {print $2}' /boot/extlinux/extlinux.conf)"; do
+[[ ! -e /mnt/boot/extlinux/extlinux.conf ]]
+for file in boot.cmd boot.scr bootEnv.txt; do
+  cmp "/boot/$file" "/mnt/boot/$file"
+done
+grep -aFq ' bootEnv.txt;' /mnt/boot/boot.scr
+if [[ -s /boot/rk-kernel.dtb ]]; then
+  for file in Image rk-kernel.dtb "dtb/$(awk '$1 == "setenv" && $2 == "fdtfile" {print $3}' /boot/boot.cmd)"; do
     cmp "/boot/$file" "/mnt/boot/$file"
   done
-else
-  [[ -s /mnt/boot/bootEnv.txt ]]
-  grep -aFq ' bootEnv.txt;' /mnt/boot/boot.scr
 fi
 [[ $(cat /mnt/boot/pikvm.txt) == FIRST_BOOT=1 ]]
 [[ ! -e /mnt/boot/pikvm-reboot.txt && ! -d /mnt/boot/pikvm-scripts.d ]]

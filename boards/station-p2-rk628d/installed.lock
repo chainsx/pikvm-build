@@ -119,7 +119,7 @@ krb5 1.22.5-1
 kvmd 4.249-1
 kvmd-fan 0.33-1
 kvmd-lowlatency 4.249-4
-kvmd-platform-station-p2-rk628d 1.0-2
+kvmd-platform-station-p2-rk628d 1.0-3
 kvmd-webterm 0.53-1
 lcms2 2.20-1
 ldb 2:4.25.4-1
@@ -221,7 +221,7 @@ libyaml 0.2.5-3
 libyuv r2921+644251f25-1
 licenses 20240728-1
 linux-api-headers 7.4-1
-linux-firefly-rk35xx 5.10.198-2
+linux-firefly-rk35xx 5.10.198-3
 linux-firmware 20261224-1
 linux-firmware-amd 20261224-1
 linux-firmware-amdgpu 20261224-1
@@ -402,7 +402,7 @@ tpm2-tss 4.2.2s-2
 tree 2.1.0-1
 ttyd 1.7.7-4
 tzdata 2026f-1
-uboot-station-p2-rk628d 2017.09-3
+uboot-station-p2-rk628d 2017.09-4
 unrar 1:7.3.3-1
 unzip 6.0-23
 usbutils 020-1

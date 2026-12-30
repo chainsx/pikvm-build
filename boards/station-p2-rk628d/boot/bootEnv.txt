@@ -1,0 +1,3 @@
+verbosity=7
+serialcon=ttyS2
+extraargs=cma=256M coherent_pool=1m systemd.gpt_auto=0 cgroup_enable=memory swapaccount=1 swiotlb=0x10000 net.ifnames=0 fsck.repair=yes audit=0
