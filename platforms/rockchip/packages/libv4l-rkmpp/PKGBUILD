@@ -1,0 +1,38 @@
+source "$startdir/../versions.env"
+pkgname=libv4l-rkmpp
+pkgver=$LIBV4L_RKMPP_VERSION
+pkgrel=$LIBV4L_RKMPP_PKGREL
+pkgdesc='Rockchip MPP V4L2 M2M codec plugin for PiKVM'
+arch=(aarch64)
+url=https://github.com/JeffyCN/libv4l-rkmpp
+license=(LGPL-2.0-or-later)
+depends=("rockchip-mpp=$RKMPP_VERSION-$RKMPP_PKGREL" "v4l-utils-rkmpp=$V4L_UTILS_VERSION-$V4L_UTILS_PKGREL")
+makedepends=(meson ninja)
+options=(!debug)
+source=("libv4l-rkmpp-$LIBV4L_RKMPP_TAG.tar.gz"
+        0000-backport-1.9.0.patch
+        0001-rkmpp-v4l2-m2m-fixes.patch
+        0002-live-video.patch)
+sha256sums=("$LIBV4L_RKMPP_SHA256"
+            641ca3bec09c361908453bc20dbe8c5be2b2bbea8088656cd1298ae391af19fb
+            5dcc430d327ab0bbb65d8791d07a94dbce5459528b4cb8ac50bf6ba22606c2ee
+            5c7d5467e74169bcf161220f55a7ef493ddc8ffcf5a5d20b03ee31b10e026f5b)
+
+prepare() {
+  local p
+  for p in "${source[@]:1}"; do
+    patch -d "libv4l-rkmpp-$LIBV4L_RKMPP_TAG" -p1 --fuzz=0 < "$p"
+  done
+}
+
+build() {
+  export PKG_CONFIG_PATH=/opt/rkmpp/lib/pkgconfig
+  meson setup build "libv4l-rkmpp-$LIBV4L_RKMPP_TAG" \
+    --prefix=/opt/rkmpp --libdir=lib --buildtype=release
+  grep -F "Project version: $pkgver" build/meson-logs/meson-log.txt
+  meson compile -C build
+}
+
+package() {
+  DESTDIR="$pkgdir" meson install -C build
+}

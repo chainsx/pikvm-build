@@ -1,0 +1,25 @@
+diff --git a/Makefile b/Makefile
+index 6d32b20..eec9483 100644
+--- a/Makefile
++++ b/Makefile
+@@ -312,14 +312,15 @@ extract: $(__DEP_TOOLBOX)
+ 	#
+ 	rm -rf $(_EMPTY_DIR) $(_RESULT_ROOTFS)
+ 	mkdir $(_EMPTY_DIR) $(_RESULT_ROOTFS)
+-	echo "FROM $(call read_built_config,IMAGE)" \
+-		| $(DOCKER) build $(_EMPTY_DIR) \
+-			--file=- \
+-			--output=type=tar,dest=$(_RESULT_ROOTFS).tar
++	container="$$( $(DOCKER) create "$(call read_built_config,IMAGE)" /bin/sh )"; \
++	trap '$(DOCKER) rm "$$container"' EXIT; \
++	$(DOCKER) export --output="$(_RESULT_ROOTFS).tar" "$$container"
++	# docker export may include this marker; on real hardware it disables
++	# services gated by ConditionVirtualization=!container (e.g. NTP).
+ 	$(DOCKER_RUN_TTY) \
+ 			$(_CACHE_VOLUME_OPTS) \
+ 		$(_TOOLBOX_IMAGE) \
+-			tar --sparse -xf \
++			tar --sparse --exclude=.dockerenv --exclude=.containerenv -xf \
+ 				$(_RESULT_ROOTFS).tar \
+ 				-C $(_RESULT_ROOTFS)
+ 	$(DOCKER_RUN_TTY) \

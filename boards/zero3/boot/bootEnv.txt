@@ -1,0 +1,6 @@
+verbosity=4
+bootlogo=false
+console=serial
+serialcon=ttyS2
+use_initrd=no
+extraargs=cma=256M

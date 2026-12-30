@@ -1,0 +1,41 @@
+source "$startdir/../versions.env"
+pkgname=v4l-utils-rkmpp
+pkgver=$V4L_UTILS_VERSION
+pkgrel=$V4L_UTILS_PKGREL
+pkgdesc='Private libv4l2 with the Rockchip mmap plugin ABI'
+arch=(aarch64)
+url=https://github.com/gjasny/v4l-utils
+license=(GPL-2.0-or-later LGPL-2.1-or-later)
+depends=(glibc)
+makedepends=(meson ninja)
+options=(!debug)
+source=("v4l-utils-$V4L_UTILS_TAG.tar.gz"
+        0000-libv4l2-support-mmap-to-libv4l-plugin.patch
+        0001-libv4l2-publish-devices_used-under-the-open-mutex.patch)
+sha256sums=("$V4L_UTILS_SHA256"
+            9b56d4219eae95a6597cd63b9fac72ca7b2c122bf210772df467333d9d0bdd56
+            06084eefadfd7edf90a028eef5f669fcd25fadcc3bdfc0e4a318f9bcd8fe01ef)
+
+prepare() {
+  for p in "${source[@]:1}"; do
+    patch -d v4l-utils-*/ -p1 --fuzz=0 < "$p"
+  done
+}
+
+build() {
+  meson setup build v4l-utils-*/ --prefix=/opt/rkmpp --libdir=lib \
+    --buildtype=release -Dauto_features=disabled -Dv4l-utils=false
+  meson compile -C build
+}
+
+package() {
+  DESTDIR="$pkgdir" meson install -C build
+  # Keep the plugin loader, but not the legacy single-plane adapter. It
+  # probes the MPP config files with VIDIOC_QUERYCAP before the MPP plugin
+  # gets them. uStreamer handles real multi-plane capture natively.
+  rm "$pkgdir/opt/rkmpp/lib/libv4l/plugins/libv4l-mplane.so"
+  grep -Fx "Version: $pkgver" "$pkgdir/opt/rkmpp/lib/pkgconfig/libv4l2.pc"
+  # Never overwrite Arch v4l-utils programs, keymaps or udev rules.
+  test ! -e "$pkgdir/usr"
+  test -f "$pkgdir/opt/rkmpp/lib/libv4l/v4l2convert.so"
+}

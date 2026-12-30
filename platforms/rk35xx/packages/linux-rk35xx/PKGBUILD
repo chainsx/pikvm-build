@@ -1,0 +1,30 @@
+source "$startdir/../versions.env"
+pkgname=linux-rk35xx
+pkgver=$KERNEL_VERSION
+pkgrel=$KERNEL_PKGREL
+pkgdesc='RK3566 BSP kernel, DKMS headers, boot script and LT6911C overlay for the selected board'
+arch=(aarch64)
+license=(GPL-2.0-only)
+depends=(coreutils kmod)
+makedepends=(lz4)
+provides=("linux=$pkgver" "linux-headers=$pkgver")
+conflicts=(linux-aarch64)
+backup=(boot/bootEnv.txt)
+options=(!strip !debug !purge !staticlibs !zipman)
+source=(kernel-rootfs.tar)
+noextract=(kernel-rootfs.tar)
+sha256sums=("$(awk '$2=="kernel-rootfs.tar" {print $1}' "$startdir/../firmware.sha256")")
+
+package() {
+  tar -xf kernel-rootfs.tar -C "$pkgdir" boot usr
+  # The pinned loader supports standard independent-block LZ4 frames.
+  local kernel="$pkgdir/boot/Image"
+  (( $(stat -c %s "$kernel") < 64*1024*1024 ))
+  lz4 -q -9 -BI "$kernel" "$kernel.lz4"
+  lz4 -dc "$kernel.lz4" | cmp - "$kernel"
+  rm "$kernel"
+  local moddir="$pkgdir/usr/lib/modules/$pkgver-vendor-rk35xx"
+  test -f "$moddir/modules.order"
+  # The depmod hook regenerates these after DKMS builds. They aren't static files.
+  rm -f "$moddir"/modules.{alias,dep,devname,softdep,symbols,weakdep,*.bin}
+}

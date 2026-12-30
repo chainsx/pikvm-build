@@ -1,0 +1,25 @@
+source "$startdir/../versions.env"
+pkgname=rockchip-mpp
+pkgver=$RKMPP_VERSION
+pkgrel=$RKMPP_PKGREL
+pkgdesc='Rockchip Media Process Platform for PiKVM'
+arch=(aarch64)
+url=https://github.com/rockchip-linux/mpp
+license=(Apache-2.0 MIT)
+depends=(glibc)
+makedepends=(cmake ninja)
+options=(!debug)
+source=("mpp-$RKMPP_TAG.tar.gz")
+sha256sums=("$RKMPP_SHA256")
+
+build() {
+  cmake -S "mpp-$RKMPP_TAG" -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/rkmpp -DBUILD_TEST=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  grep -Fx "Version: $pkgver" "$pkgdir/opt/rkmpp/lib/pkgconfig/rockchip_mpp.pc"
+  install -Dm644 "mpp-$RKMPP_TAG/LICENSES/MIT" "$pkgdir/usr/share/licenses/$pkgname/MIT"
+}

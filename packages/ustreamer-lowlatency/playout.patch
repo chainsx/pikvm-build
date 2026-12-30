@@ -1,0 +1,95 @@
+--- a/janus/src/client.c
++++ b/janus/src/client.c
+@@ -231,6 +231,10 @@
+ 
+ static void *_video_or_acap_thread(void *v_client, bool video) {
+ 	us_janus_client_s *const client = v_client;
++	// Choose a stable policy once per video session. Never change the
++	// encoded GOP or impose the LAN playout window on audio sessions.
++	const char *mode = getenv("PIKVM_ZERO_PLAYOUT");
++	const bool immediate = video && mode && !strcmp(mode, "1");
+ 	us_ring_s *const ring = (video ? client->video_ring : client->acap_ring);
+ 	US_A(ring != NULL);
+ 
+@@ -262,7 +266,7 @@
+ 			janus_plugin_rtp_extensions_reset(&packet.extensions);
+ 
+ 			if (rtp.first_of_frame) {
+-				if (rtp.zero_playout_delay) {
++				if (rtp.zero_playout_delay || (immediate && !atomic_load(&client->transmit_acap))) {
+ 					// https://github.com/pikvm/pikvm/issues/784
+ 					packet.extensions.min_delay = 0;
+ 					packet.extensions.max_delay = 0;
+--- a/src/ustreamer/m2m.c
++++ b/src/ustreamer/m2m.c
+@@ -302,7 +302,8 @@
+ 
+ 	if (
+ 		(run->p_width * run->p_height <= 1280 * 720)
+-		|| ((enc->out_format == V4L2_PIX_FMT_H264) && enc->boost)
++		|| ((enc->out_format == V4L2_PIX_FMT_H264) && enc->boost
++			&& !(run->p_width == 3840 && run->p_height == 2160))
+ 	) {
+ 		// H264 требует каких-то лимитов. Больше 30 не поддерживается, а при 0
+ 		// через какое-то время начинает производить некорректные фреймы.
+--- a/src/ustreamer/stream.c
++++ b/src/ustreamer/stream.c
+@@ -53,6 +53,7 @@
+ #include "encoder.h"
+ #include "workers.h"
+ #include "m2m.h"
++#include "rate.h"
+ #ifdef WITH_GPIO
+ #	include "gpio/gpio.h"
+ #endif
+@@ -327,8 +328,7 @@
+ 	_worker_context_s *ctx = v_ctx;
+ 	us_stream_s *stream = ctx->stream;
+ 
+-	uint take = 1;
+-	uint step = 1;
++	uint phase = 0;
+ 
+ 	ldf grab_after_ts = 0;
+ 	uint fluency_passed = 0;
+@@ -368,14 +368,9 @@
+ 
+ 		if (stream->desired_fps > 0) {
+ 			const uint captured_fps = us_fpsi_get(stream->run->http->captured_fpsi, NULL);
+-			take = ceilf((float)captured_fps / (float)stream->desired_fps);
+-			if (step < take) {
+-				US_LOG_DEBUG("JPEG: Passed encoding for FPS limit: step=%u, take=%u", step, take);
+-				++step;
++			if (!us_rate_take(&phase, captured_fps, stream->desired_fps)) {
+ 				us_capture_hwbuf_decref(hw);
+ 				continue;
+-			} else {
+-				step = 1;
+ 			}
+ 		}
+ 
+@@ -425,8 +420,7 @@
+ 	_worker_context_s *ctx = v_ctx;
+ 	us_stream_s *stream = ctx->stream;
+ 
+-	uint take = 1;
+-	uint step = 1;
++	uint phase = 0;
+ 
+ 	while (!atomic_load(ctx->stop)) {
+ 		us_capture_hwbuf_s *hw = _get_latest_hw(ctx->q);
+@@ -445,13 +439,8 @@
+ 		}
+ 		if (fps_limit > 0) {
+ 			const uint captured_fps = us_fpsi_get(stream->run->http->captured_fpsi, NULL);
+-			take = ceilf((float)captured_fps / (float)fps_limit);
+-			if (step < take) {
+-				US_LOG_DEBUG("H264: Passed encoding for FPS limit: step=%u, take=%u", step, take);
+-				++step;
++			if (!us_rate_take(&phase, captured_fps, fps_limit)) {
+ 				goto decref;
+-			} else {
+-				step = 1;
+ 			}
+ 		}
+ 

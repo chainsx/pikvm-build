@@ -1,0 +1,16 @@
+source "$startdir/../versions.env"
+pkgname=kvmd-platform-zero3
+pkgver=$PLATFORM_VERSION
+pkgrel=$PLATFORM_PKGREL
+pkgdesc='PiKVM ZERO 3 capture, USB gadget and hardware encoder configuration'
+depends=("linux-rk35xx=$KERNEL_VERSION-$KERNEL_PKGREL" "lt6911c-dkms=$LT6911C_VERSION-$LT6911C_PKGREL")
+_model='ZERO 3'
+_pst_mib=144
+_root_mib=272
+source=(platform modules-load.conf 99-kvmd.rules)
+sha256sums=(
+  f03cbb1d7feff255c392123433508ef14941ba0bff08361fa36f0d7126e1cf6a
+  70dfe9e561beabd92a4ead435f090a52d1eb209ceb8cd373d5e7de3e6d2ed5b0
+  3fe530bf7a12c49451badf9a5784ca49b490546e327e315a85ef9e30b89fff30
+)
+source "$startdir/../platform.inc"

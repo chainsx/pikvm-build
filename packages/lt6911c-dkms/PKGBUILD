@@ -1,0 +1,34 @@
+# Maintainer: chainsx <chainsx@users.noreply.github.com>
+
+source "$startdir/../versions.env"
+pkgname=lt6911c-dkms
+pkgver=$LT6911C_VERSION
+pkgrel=$LT6911C_PKGREL
+pkgdesc='DKMS driver for the Lontium LT6911C HDMI to CSI-2 bridge'
+arch=(any)
+url='https://github.com/chainsx/lt6911c-dkms'
+license=(GPL-2.0-only)
+depends=(dkms)
+_tree="lt6911c-dkms-${LT6911C_TAG#v}"
+source=("lt6911c-dkms-$LT6911C_TAG.tar.gz"
+        0001-zero3-capture.patch 0002-kvm-edid.patch 0003-stream-sync.patch 0004-uhd-limit.patch dkms-arm64.patch)
+sha256sums=("$LT6911C_SHA256"
+            240a3fd34aea02d4fb9b1d6b67af785a5bb1c7cfcf47421d205aec606d30c6d1
+            c408433b9119ab5c82a4faaa2397a0088bac08f0e23f7614a37f6fdfa1c74828
+            baa597e3c9c194258eb0d82dbad86130615051cacd76b4e4f3f21591827085e8
+            24cacb266ae96655128326bc176ed32f0a5fed80b69e068e02333cbdc876489a
+            56d8649cbc43d1811e82194699d82589a4eba1880714f0b3a7134910e8d3b376)
+
+prepare() {
+  patch -d "$_tree" -p1 --fuzz=0 < 0001-zero3-capture.patch
+  patch -d "$_tree/dkms/lt6911c-$pkgver" -p1 --fuzz=0 < 0002-kvm-edid.patch
+  patch -d "$_tree/dkms/lt6911c-$pkgver" -p1 --fuzz=0 < 0003-stream-sync.patch
+  patch -d "$_tree/dkms/lt6911c-$pkgver" -p1 --fuzz=0 < 0004-uhd-limit.patch
+  patch -d "$_tree/dkms/lt6911c-$pkgver" -p1 --fuzz=0 < dkms-arm64.patch
+  grep -Fx "PACKAGE_VERSION=\"$pkgver\"" "$_tree/dkms/lt6911c-$pkgver/dkms.conf"
+}
+
+package() {
+  install -Dm644 -t "$pkgdir/usr/src/lt6911c-$pkgver" \
+    "$_tree/dkms/lt6911c-$pkgver/"{dkms.conf,Makefile,lt6911c.c}
+}

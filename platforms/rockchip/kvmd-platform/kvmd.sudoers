@@ -1,0 +1,2 @@
+kvmd ALL=(root) NOPASSWD: /usr/bin/kvmd-helper-otgmsd-remount rw, /usr/bin/kvmd-helper-otgmsd-remount ro
+kvmd-pst ALL=(root) NOPASSWD: /usr/bin/kvmd-helper-pst-remount rw, /usr/bin/kvmd-helper-pst-remount ro

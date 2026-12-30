@@ -1,0 +1,83 @@
+#!/usr/bin/python
+"""Grow the existing @MODEL@ MSD filesystem, never recreate it."""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(f"grow-msd: {message}")
+
+
+def read(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def number(path):
+    return int(path.read_text())
+
+
+def mount_device(path):
+    dev = path.stat().st_dev
+    return Path(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}").resolve(strict=True)
+
+
+def grow(root):
+    # Do not assume mmcblk0, or trust a label that can also be present on USB.
+    disk = mount_device(root).parent
+    device = f"/dev/{disk.name}"
+    msd = root / "var/lib/kvmd/msd"
+    layout = (
+        (16, "boot", "PIBOOT", "vfat"),
+        (@PST@, "var/lib/kvmd/pst", "PIPST", "ext4"),
+        (@ROOT@, ".", "PIROOT", "ext4"),
+        (3966, "var/lib/kvmd/msd", "PIMSD", "ext4"),
+    )
+    require(not number(disk / "ro"), "read-only disk")
+    table = json.loads(read("sfdisk", "--json", device))["partitiontable"]
+    parts = table["partitions"]
+    require(table["label"] == "gpt" and table["sectorsize"] == 512 and len(parts) == 4,
+            "expected a four-partition GPT with 512-byte sectors")
+    for i, (part, (start, path, label, fs)) in enumerate(zip(parts, layout), 1):
+        block = mount_device(root / path)
+        node = part["node"]
+        require(block.parent == disk and number(block / "partition") == i
+                and node == f"/dev/{block.name}" and not number(block / "ro"),
+                f"unexpected mount for {label}")
+        require(start * 2048 == part["start"] == number(block / "start")
+                and part["size"] == number(block / "size")
+                and (i == 4 or part["start"] + part["size"] == parts[i]["start"]),
+                f"unexpected geometry for {label}")
+        fields = dict(line.split("=", 1) for line in read("blkid", "-p", "-o", "export", node).splitlines())
+        require(fields.get("LABEL") == label and fields.get("TYPE") == fs, f"unexpected filesystem for {label}")
+
+    # Standard GPT: leave 32 sectors of entries and the secondary header.
+    last = number(disk / "size") - 34
+    target = last + 1 - parts[3]["start"]
+    require(table["firstlba"] == 34 and table["lastlba"] <= last, "unexpected GPT boundaries")
+    require(128 * 2048 <= parts[3]["size"] <= target, "invalid MSD size")
+    require(os.statvfs(msd).f_flag & os.ST_RDONLY, "MSD already in use for writes")
+    if parts[3]["size"] < target:
+        # sfdisk also relocates the backup GPT. The root is in use, so notify
+        # the kernel only about partition 4, not the whole partition table.
+        subprocess.run(["sfdisk", "--lock", "--no-reread", "--no-tell-kernel", "--wipe", "never",
+                        "--wipe-partitions", "never", "-N", "4", device], input=b", +\n", check=True)
+        updated = json.loads(read("sfdisk", "--json", device))["partitiontable"]
+        parts[3]["size"] = target
+        require(updated["partitions"] == parts and updated["lastlba"] == last, "GPT verification failed")
+        subprocess.run(["resizepart", device, "4", str(target)], check=True)
+
+    # Also resume after power loss between GPT and filesystem growth. Online
+    # resize preserves UUID and contents; restore PiKVM's normal read-only mode.
+    require(number(mount_device(msd) / "size") == target, "kernel did not accept new size")
+    subprocess.run(["mount", "-o", "remount,rw", msd], check=True)
+    try:
+        subprocess.run(["resize2fs", parts[3]["node"]], check=True)
+    finally:
+        subprocess.run(["mount", "-o", "remount,ro", msd], check=True)
+
+
+if __name__ == "__main__":
+    grow(Path("/"))

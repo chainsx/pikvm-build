@@ -1,0 +1,491 @@
+--- a/health.py
++++ b/health.py
+@@ -22,6 +22,7 @@
+ 
+ import asyncio
+ import copy
++import os
+ 
+ from typing import Callable
+ from typing import AsyncGenerator
+@@ -140,6 +141,10 @@
+             }
+ 
+     async def __get_throttling(self) -> (dict | None):
++        # The firmware throttling bits have no equivalent on other SoCs.
++        # Leave them unknown rather than claiming a healthy supply.
++        if not os.path.exists("/dev/vcio_gencmd"):
++            return None
+         # https://www.raspberrypi.org/forums/viewtopic.php?f=63&t=147781&start=50#p972790
+         flags = await self.__parse_vcgencmd(
+             arg="get_throttled",
+--- a/server.py
++++ b/server.py
+@@ -54,6 +54,7 @@
+     meta:         dict = dataclasses.field(default_factory=dict)
+     clients:      dict[WsSession, "_Client"] = dataclasses.field(default_factory=dict)
+     key_required: bool = dataclasses.field(default=False)
++    ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+ 
+     def is_diff(self) -> bool:
+         return StreamerFormats.is_diff(self.streamer.get_format())
+@@ -64,25 +65,23 @@
+     ws:     WsSession
+     src:    _Source
+     sender: asyncio.Task
+-    _queue: asyncio.Queue[dict] = dataclasses.field(default_factory=(lambda: asyncio.Queue(32)))
++    # Bound stale frames per viewer, not per stream. On overflow do not
++    # feed a broken delta chain to the browser while waiting for the IDR.
++    _queue: asyncio.Queue[dict] = dataclasses.field(default_factory=(lambda: asyncio.Queue(3)))
++    _wait_key: bool = False
+ 
+     async def get_frame(self) -> dict:
+         return (await self._queue.get())
+ 
+     async def put_frame(self, frame: dict) -> bool:  # Overflow/wipe flag
+-        try:
+-            self._queue.put_nowait(frame)
+-        except asyncio.QueueFull:
+-            # Если какой-то из клиентов не справляется, очищаем ему очередь и запрашиваем кейфрейм.
+-            # Я вижу у такой логики кучу минусов, хз как себя покажет, но лучше пока ничего не придумал.
+-            for _ in range(self._queue.qsize()):
+-                try:
+-                    self._queue.get_nowait()
+-                except asyncio.QueueEmpty:
+-                    break
++        if self._queue.full():
++            while not self._queue.empty():
++                self._queue.get_nowait()
++            self._wait_key = self.src.is_diff()
++        if self._wait_key and not frame["key"]:
+             return True
+-        except Exception:
+-            pass
++        self._wait_key = False
++        self._queue.put_nowait(frame)
+         return False
+ 
+ 
+@@ -167,9 +166,12 @@
+         src: (_Source | None) = self.__media.get(m_type, {}).get(m_fmt)
+         if src is None:
+             return False
++        if ws in src.clients:
++            return True  # Repeated start must not leak the first sender.
+         client = _Client(ws, src, None)  # type: ignore
+         client.sender = aiotools.create_deadly_task(str(ws), self.__sender(client))
+         src.clients[ws] = client
++        src.ready.set()
+         get_logger(0).info("Streaming %s to %s ...", src.streamer, ws)
+         return True
+ 
+@@ -223,9 +225,9 @@
+     async def __streamer(self, src: _Source) -> None:
+         logger = get_logger(0)
+         while True:
+-            if len(src.clients) == 0:
+-                await asyncio.sleep(1)
+-                continue
++            while not src.clients:
++                src.ready.clear()
++                await src.ready.wait()
+ 
+             try:
+                 async with src.streamer.reading() as read_frame:
+@@ -245,4 +247,5 @@
+                     logger.error("Streamer error: %s: %s", src.streamer, tools.efmt(ex))
+             except Exception:
+                 get_logger(0).exception("Unexpected streamer error: %s", src.streamer)
+-            await asyncio.sleep(1)
++            if src.clients:  # Failed read, not normal idle shutdown.
++                await asyncio.sleep(0.25)
+--- a/stream.js
++++ b/stream.js
+@@ -234,7 +234,7 @@
+ 				__state.features = state.features;
+ 				__state.limits = state.limits; // Following together with features
+ 			}
+-			if (__state.features !== undefined && state.streamer !== undefined) {
++			if (state.streamer !== undefined) {
+ 				__state.streamer = state.streamer;
+ 				__setControlsEnabled(!!state.streamer);
+ 			}
+@@ -246,7 +246,8 @@
+ 	};
+ 
+ 	var __applyState = function(state) {
+-		if (__janus_imported === null) {
++		// A direct player does not depend on the optional Janus import.
++		if (__janus_imported === null && tools.storage.get("stream.mode", "janus") !== "media") {
+ 			// XXX: This warning is triggered by visibilitychange event via the __visibilityHook()
+ 			// alert("__janus_imported is null, please report");
+ 			return;
+@@ -326,8 +327,10 @@
+ 			}
+ 		}
+ 
+-		if (state.streamer) {
+-			let s = state.streamer;
++		// Features and the live stream can arrive in either order.
++		let current = (state.features ? __state.streamer : state.streamer);
++		if (current) {
++			let s = current;
+ 			__res = s.source.resolution;
+ 			__streamer.ensureStream(s);
+ 			//__applyAudioVolume();
+--- a/stream_media.js
++++ b/stream_media.js
+@@ -32,7 +32,10 @@
+ 	/************************************************************************/
+ 
+ 	var __stop = false;
+-	var __ensuring = false;
++	var __retry_timer = null;
++	var __retry_delay = 250;
++	var __started = 0;
++	var __key_sent = false;
+ 
+ 	var __ws = null;
+ 	var __ping_timer = null;
+@@ -41,8 +44,10 @@
+ 	var __codec = "";
+ 	var __decoder = null;
+ 	var __frame = null;
++	var __latest_ts = 0;
++	var __last_draw = 0;
+ 	var __canvas = $("stream-canvas");
+-	var __ctx = __canvas.getContext("2d");
++	var __ctx = __canvas.getContext("2d", {alpha: false, desynchronized: true});
+ 
+ 	var __state = null;
+ 	var __fps_accum = 0;
+@@ -82,34 +87,44 @@
+ 	self.ensureStream = function(state) {
+ 		__state = state;
+ 		__stop = false;
+-		__ensureMedia(false);
++		__ensureMedia();
+ 	};
+ 
+ 	self.stopStream = function() {
+ 		__stop = true;
+-		__ensuring = false;
++		clearTimeout(__retry_timer);
++		__retry_timer = null;
++		__retry_delay = 250;
+ 		__wsForceClose();
+ 		__setInfo(false, false, "");
+ 	};
+ 
+-	var __ensureMedia = function(internal) {
+-		if (__ws === null && !__stop && (!__ensuring || internal)) {
+-			__ensuring = true;
++	var __ensureMedia = function() {
++		if (__ws === null && !__stop && __retry_timer === null) {
+ 			__setInactive();
+ 			__setInfo(false, false, "");
+ 			__logInfo("Starting Media ...");
+-			__ws = new WebSocket(tools.makeWsUrl("api/media/ws"));
++			try {
++				__ws = new WebSocket(tools.makeWsUrl("api/media/ws"));
++			} catch (ex) {
++				__wsErrorHandler(ex.message);
++				return;
++			}
++			__started = performance.now();
++			__last_draw = 0;
++			__key_sent = false;
++			__ping_timer = setInterval(__ping, 1000);
+ 			__ws.binaryType = "arraybuffer";
+ 			__ws.onopen = __wsOpenHandler;
+ 			__ws.onerror = __wsErrorHandler;
+ 			__ws.onclose = __wsCloseHandler;
+-			__ws.onmessage = async (ev) => {
++			__ws.onmessage = (ev) => {
+ 				try {
+ 					if (typeof ev.data === "string") {
+ 						ev = JSON.parse(ev.data);
+ 						__wsJsonHandler(ev.event_type, ev.event);
+ 					} else { // Binary
+-						await __wsBinHandler(ev.data);
++						__wsBinHandler(ev.data);
+ 					}
+ 				} catch (ex) {
+ 					__wsErrorHandler(ex);
+@@ -121,11 +136,23 @@
+ 	var __wsOpenHandler = function(ev) {
+ 		__logInfo("Socket opened:", ev);
+ 		__missed_heartbeats = 0;
+-		__ping_timer = setInterval(__ping, 1000);
+ 	};
+ 
+ 	var __ping = function() {
+ 		try {
++			// A pong only proves the socket is alive, not that start reached
++			// the sender or that the decoder has an intact reference chain.
++			let age = performance.now() - (__last_draw || __started);
++			if (age >= 4000 && !document.hidden) {
++				throw new Error("No decoded video; restarting media");
++			}
++			if (__ws.readyState !== WebSocket.OPEN) {
++				return;
++			}
++			if (age >= 1500 && __codec && !__key_sent) {
++				__ws.send(new Uint8Array([1]));
++				__key_sent = true;
++			}
+ 			__missed_heartbeats += 1;
+ 			if (__missed_heartbeats >= 5) {
+ 				throw new Error("Too many missed heartbeats");
+@@ -145,7 +172,7 @@
+ 
+ 	var __wsForceClose = function() {
+ 		if (__ws) {
+-			__ws.onclose = null;
++			__ws.onopen = __ws.onmessage = __ws.onerror = __ws.onclose = null;
+ 			__ws.close();
+ 		}
+ 		__wsCloseHandler(null);
+@@ -168,8 +195,13 @@
+ 		__missed_heartbeats = 0;
+ 		__fps_accum = 0;
+ 		__ws = null;
+-		if (!__stop) {
+-			setTimeout(() => __ensureMedia(true), 1000);
++		__codec = "";
++		if (!__stop && __retry_timer === null) {
++			__retry_timer = setTimeout(() => {
++				__retry_timer = null;
++				__ensureMedia();
++			}, __retry_delay);
++			__retry_delay = Math.min(4000, __retry_delay * 2);
+ 		}
+ 	};
+ 
+@@ -185,6 +217,7 @@
+ 			let msg = "No H.264 stream available on PiKVM";
+ 			__setInfo(false, false, msg);
+ 			__logInfo(msg);
++			clearInterval(__ping_timer); // Unsupported, not a transient stall.
+ 			return;
+ 		}
+ 		if (!window.VideoDecoder) {
+@@ -194,6 +227,7 @@
+ 			}
+ 			__setInfo(false, false, msg);
+ 			__logInfo(msg);
++			clearInterval(__ping_timer); // Unsupported, not a transient stall.
+ 			return;
+ 		}
+ 		__codec = `avc1.${formats.h264.profile_level_id}`;
+@@ -203,24 +237,32 @@
+ 		}));
+ 	};
+ 
+-	var __wsBinHandler = async (data) => {
++	var __wsBinHandler = (data) => {
+ 		let header = new Uint8Array(data.slice(0, 2));
+ 		if (header[0] === 255) { // Pong
+ 			__missed_heartbeats = 0;
+ 		} else if (header[0] === 1) { // Video frame
+ 			let key = !!header[1];
+-			if (await __ensureDecoder(key)) {
+-				await __processFrame(key, data.slice(2));
++			// Discard an overloaded decode chain as a unit, never just
++			// one reference frame. Ask the server for an IDR immediately.
++			if (__decoder?.decodeQueueSize > 3) {
++				__decoder.reset();
++				if (!key) {
++					__ws.send(new Uint8Array([1]));
++				}
++			}
++			if (__ensureDecoder(key)) {
++				__processFrame(key, data.slice(2));
+ 			}
+ 		}
+ 	};
+ 
+-	var __ensureDecoder = async (key) => {
++	var __ensureDecoder = (key) => {
+ 		if (__codec === "") {
+ 			return false;
+ 		}
+ 		if (__decoder === null || __decoder.state === "closed") {
+-			let started = (__codec !== "");
++			let need_key = !key && !__key_sent;
+ 			let codec = __codec;
+ 			__closeDecoder();
+ 			__codec = codec;
+@@ -228,15 +270,16 @@
+ 				"output": __renderFrame,
+ 				"error": (err) => __logInfo(err.message),
+ 			});
+-			if (started) {
+-				__ws.send(new Uint8Array([0]));
++			if (need_key) {
++				__ws.send(new Uint8Array([1]));
++				__key_sent = true;
+ 			}
+ 		}
+ 		if (__decoder.state !== "configured") {
+ 			if (!key) {
+ 				return false;
+ 			}
+-			await __decoder.configure({"codec": __codec, "optimizeForLatency": true});
++			__decoder.configure({"codec": __codec, "optimizeForLatency": true});
+ 		}
+ 		if (__decoder.state === "configured") {
+ 			__setActive();
+@@ -245,19 +288,22 @@
+ 		return false;
+ 	};
+ 
+-	var __processFrame = async (key, raw) => {
++	var __processFrame = (key, raw) => {
++		__latest_ts = Math.floor(performance.now() * 1000);
+ 		let chunk = new EncodedVideoChunk({
+-			"timestamp": (performance.now() + performance.timeOrigin) * 1000,
++			"timestamp": __latest_ts,
+ 			"type": (key ? "key" : "delta"),
+ 			"data": raw,
+ 		});
+-		await __decoder.decode(chunk);
++		__decoder.decode(chunk);
+ 	};
+ 
+ 	var __closeDecoder = function() {
+ 		if (__decoder !== null) {
+ 			try {
+-				__decoder.close();
++				if (__decoder.state !== "closed") {
++					__decoder.close();
++				}
+ 			} finally {
+ 				__codec = "";
+ 				__decoder = null;
+@@ -273,12 +319,19 @@
+ 	};
+ 
+ 	var __renderFrame = function(frame) {
+-		if (__frame === null) {
+-			__frame = frame;
+-			window.requestAnimationFrame(__drawPendingFrame, __canvas);
+-		} else {
++		// Skip expensive canvas copies when decoding has fallen behind.
++		// Keep decoding references, always draw the newest submission and
++		// guarantee progress on slower clients even under continuous load.
++		let now = performance.now();
++		if (frame.timestamp < __latest_ts && now - frame.timestamp / 1000 > 16 && now - __last_draw < 50) {
+ 			__closeFrame(frame);
++			return;
+ 		}
++		__last_draw = now;
++		__key_sent = false;
++		__retry_delay = 250;
++		__frame = frame;
++		__drawPendingFrame();
+ 	};
+ 
+ 	var __drawPendingFrame = function() {
+--- a/stream_janus.js
++++ b/stream_janus.js
+@@ -600,7 +600,12 @@
+ 				if (added && reason === "created") {
+ 					__addTrack(track);
+ 					if (track.kind === "video") {
+-						//__sendKeyRequired();
++						// Hint only: WebRTC may keep buffering to compensate for jitter.
++						for (let rx of (__handle?.webrtcStuff?.pc?.getReceivers() || [])) {
++							if (rx.track === track && "jitterBufferTarget" in rx) {
++								try { rx.jitterBufferTarget = 0; } catch (ex) { __logInfo(ex); }
++							}
++						}
+ 						__startInfoInterval();
+ 					}
+ 				} else if (!added && reason === "ended") {
+--- a/mouse.js
++++ b/mouse.js
+@@ -39,6 +39,8 @@
+ 	var __keypad = null;
+ 
+ 	var __timer = null;
++	var __rate = 10;
++	var __last_move = -Infinity;
+ 
+ 	var __touch_pos = null;
+ 
+@@ -62,10 +64,7 @@
+ 
+ 		tools.storage.bindSimpleSlider($("hid-mouse-rate-slider"), "hid.mouse.rate", 10, 100, 10, 10, function (value) {
+ 			$("hid-mouse-rate-value").innerText = value + " ms";
+-			if (__timer) {
+-				clearInterval(__timer);
+-			}
+-			__timer = setInterval(__sendPlannedMove, value);
++			__rate = value;
+ 		});
+ 
+ 		document.addEventListener("pointerlockchange", __relativeCapturedHandler); // Only for relative
+@@ -98,6 +97,12 @@
+ 	/************************************************************************/
+ 
+ 	self.setSocket = function(ws) {
++		// Never replay movement queued by a previous session.
++		clearTimeout(__timer);
++		__timer = null;
++		__last_move = -Infinity;
++		__abs_pos = null;
++		__rel_deltas = [];
+ 		__ws = ws;
+ 		if (!__abs && __isRelativeCaptured()) {
+ 			document.exitPointerLock();
+@@ -231,6 +236,7 @@
+ 		if (ev.touches.length === 1) {
+ 			if (__abs) {
+ 				__abs_pos = pos;
++				__planMove();
+ 			} else if (__touch_pos !== null) {
+ 				__sendOrPlanRelativeMove({
+ 					"x": (pos.x - __touch_pos.x),
+@@ -283,6 +289,7 @@
+ 				"x": Math.max(Math.round(ev.clientX - rect.left), 0),
+ 				"y": Math.max(Math.round(ev.clientY - rect.top), 0),
+ 			};
++			__planMove();
+ 		} else if (__isRelativeCaptured()) {
+ 			__sendOrPlanRelativeMove({
+ 				"x": ev.movementX,
+@@ -336,6 +343,7 @@
+ 		if (delta.x || delta.y) {
+ 			if ($("hid-mouse-squash-switch").checked) {
+ 				__rel_deltas.push(delta);
++				__planMove();
+ 			} else {
+ 				tools.debug("Mouse: relative:", delta);
+ 				__sendEvent("mouse_relative", {"delta": delta});
+@@ -343,7 +351,25 @@
+ 		}
+ 	};
+ 
++	// Send the leading edge immediately; coalesce bursts until the chosen
++	// interval expires. Buttons and touch end still flush movement first.
++	var __planMove = function() {
++		if (__timer === null) {
++			let delay = __rate - (performance.now() - __last_move);
++			if (delay <= 0) {
++				__sendPlannedMove();
++			} else {
++				__timer = setTimeout(__sendPlannedMove, Math.ceil(delay));
++			}
++		}
++	};
++
+ 	var __sendPlannedMove = function() {
++		clearTimeout(__timer);
++		__timer = null;
++		if (__abs_pos !== null || __rel_deltas.length) {
++			__last_move = performance.now();
++		}
+ 		if (__abs) {
+ 			if (__abs_pos !== null) {
+ 				let geo = __getGeometry();

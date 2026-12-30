@@ -1,0 +1,75 @@
+--- a/lt6911c.c
++++ b/lt6911c.c
+@@ -40,8 +40,9 @@
+ #define LT_TX_BASE          0xc200
+ #define LT_CSI_YUV422_8     0x1e
+ #define LT_POLL_MS          600
+-#define LT_SOF_CHECK_MS     100
++#define LT_SOF_CHECK_MS     50
+ #define LT_SEARCH_MS        200
++#define LT_TRAIN_MS         400
+ #define LT_MAX_REUSE_MS     1500
+ #define LT_TX_RESYNC_MS     400
+ 
+@@ -711,7 +712,7 @@
+ 	/* The lock bit can flicker while the MCU updates its timing registers.
+ 	 * Confirm a transient loss once before retraining a stable input.
+ 	 */
+-	if (!lt->signal_error && ret == -ENOLCK) {
++	if (!lt->signal_error && (ret == -ENOLCK || ret == -ERANGE)) {
+ 		usleep_range(12000, 14000);
+ 		ret = lt_snapshot(lt, &t);
+ 	}
+@@ -743,7 +744,7 @@
+ 	 * register window again, even if a client keeps querying timings.
+ 	 */
+ 	lt->sample_until = lt->last_read + msecs_to_jiffies(
+-		ret && ret != -ENOLCK ? LT_SEARCH_MS : LT_POLL_MS);
++		!ret ? LT_POLL_MS : ret == -ENOLCK ? LT_TRAIN_MS : LT_SEARCH_MS);
+ 	if (changed) {
+ 		if (!ret)
+ 			dev_info(&lt->client->dev, "HDMI %ux%u, %llu Hz pixel clock, CSI-2 YUV422 link %lld Hz\n",
+@@ -850,17 +851,14 @@
+ 	    (lt->streaming && (lt->signal_error || lt_sof_timeout(lt)) &&
+ 	     time_after_eq(jiffies, lt->sample_until)))
+ 		lt_update(lt);
+-	interval = lt->streaming ? LT_SOF_CHECK_MS :
+-		   (lt->signal_error ? LT_SEARCH_MS : LT_POLL_MS);
+-	/* A recent query may have refreshed the sample between polls. */
+-	if (!lt->streaming && !lt->signal_error) {
+-		long left = lt->sample_until - jiffies;
+-
+-		if (left > 0)
+-			interval = max(1U, jiffies_to_msecs(left));
+-	}
++	/* Do not stop the MCU every 600 ms on an idle locked input. The
++	 * next timing query revalidates the sample before enabling DMA.
++	 * Continue looking for a source during unlock and HPD recovery.
++	 */
++	interval = lt->streaming ? LT_SOF_CHECK_MS : LT_SEARCH_MS;
++	if (lt->streaming || lt->signal_error || lt->reset_held)
++		mod_delayed_work(system_wq, &lt->poll, msecs_to_jiffies(interval));
+ 	mutex_unlock(&lt->lock);
+-	schedule_delayed_work(&lt->poll, msecs_to_jiffies(interval));
+ }
+ 
+ static int lt_query_dv(struct v4l2_subdev *sd, struct v4l2_dv_timings *t)
+@@ -872,6 +870,8 @@
+ 	ret = lt_refresh_due(lt) ? lt_update(lt) : lt->signal_error;
+ 	if (!ret)
+ 		*t = lt->timings;
++	else if (!lt->streaming && !delayed_work_pending(&lt->poll))
++		schedule_delayed_work(&lt->poll, msecs_to_jiffies(LT_SEARCH_MS));
+ 	mutex_unlock(&lt->lock);
+ 	return ret;
+ }
+@@ -1361,7 +1361,8 @@
+ 	}
+ 	dev_info(dev, "LT6911C ID 0x%04x, CSI-2 4 lanes, link %lld Hz\n",
+ 		 LT_ID, lt->link_freq);
+-	schedule_delayed_work(&lt->poll, msecs_to_jiffies(LT_POLL_MS));
++	if (lt->signal_error)
++		mod_delayed_work(system_wq, &lt->poll, msecs_to_jiffies(LT_SEARCH_MS));
+ 	return 0;
+ 
+ cleanup:

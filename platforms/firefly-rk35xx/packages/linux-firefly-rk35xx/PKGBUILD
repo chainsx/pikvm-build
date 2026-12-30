@@ -1,0 +1,23 @@
+source "$startdir/../versions.env"
+pkgname=linux-firefly-rk35xx
+pkgver=$FIREFLY_KERNEL_VERSION
+pkgrel=$FIREFLY_KERNEL_PKGREL
+pkgdesc='Firefly RK3568 BSP kernel, headers, RK628D, AP6275S firmware and extlinux'
+arch=(aarch64)
+license=(GPL-2.0-only LicenseRef-Firefly-Firmware)
+depends=(coreutils kmod)
+provides=("linux=$pkgver" "linux-headers=$pkgver")
+conflicts=(linux-aarch64)
+backup=(boot/extlinux/extlinux.conf)
+options=(!strip !debug !purge !staticlibs !zipman)
+source=(kernel-rootfs.tar)
+noextract=(kernel-rootfs.tar)
+sha256sums=("$(awk '$2=="kernel-rootfs.tar" {print $1}' "$startdir/../firmware.sha256")")
+
+package() {
+  tar -xf kernel-rootfs.tar -C "$pkgdir" boot usr
+  local moddir="$pkgdir/usr/lib/modules/$pkgver-firefly-rk35xx"
+  test -f "$moddir/modules.order"
+  # The depmod hook regenerates these after DKMS builds. They aren't static files.
+  rm -f "$moddir"/modules.{alias,dep,devname,softdep,symbols,weakdep,*.bin}
+}

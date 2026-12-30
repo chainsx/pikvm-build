@@ -1,0 +1,6 @@
+enc
+log-level=1
+type=enc
+codecs=H.264
+max-width=4096
+max-height=2160

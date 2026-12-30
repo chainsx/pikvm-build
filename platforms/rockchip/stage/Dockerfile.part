@@ -1,0 +1,34 @@
+# This board boots its own kernel directly, without an initramfs. Remove
+# conflicting packages, not just their files: upgrades must not restore them.
+RUN ln -sf /dev/null /etc/pacman.d/hooks/90-mkinitcpio-install.hook \
+    && pacman -R --noconfirm linux-aarch64 raspberrypi-bootloader uboot-raspberrypi \
+    && rm -rf /boot/*
+
+COPY stages/board/packages/ /tmp/board/
+# Do not load target modules or apply target CPU policy permissions to the
+# build host's /sys. Both hooks remain enabled on the installed system.
+RUN cd /tmp/board \
+    && sha256sum -c SHA256SUMS \
+    && test -f /usr/share/libalpm/hooks/21-systemd-tmpfiles.hook \
+    && ln -s /dev/null /etc/pacman.d/hooks/21-systemd-tmpfiles.hook \
+    && ln -s /dev/null /etc/pacman.d/hooks/36-systemd-modules-load.hook \
+    && pacman -U --noconfirm ./*.pkg.tar.zst \
+    && rm /etc/pacman.d/hooks/21-systemd-tmpfiles.hook /etc/pacman.d/hooks/36-systemd-modules-load.hook \
+    && kernel_release="$(cat kernel-release)" \
+    && depmod -a "$kernel_release" \
+    && if grep -q '^lt6911c-dkms ' packages.txt; then \
+         dkms status -m lt6911c -k "$kernel_release" | grep -F ': installed' && modinfo -k "$kernel_release" lt6911c; \
+       fi \
+    && install -Dm644 -t /usr/share/pikvm/build versions.env kernel-release packages.txt SHA256SUMS firmware.sha256 build-deps.txt \
+    && cd / && rm -rf /tmp/board
+
+# Local storage and KVMD don't need a DHCP lease to start. Keep networkd
+# enabled, but don't block boot on an unplugged Ethernet cable.
+# Use local ICE candidates instead of waiting for an external STUN server.
+RUN systemctl disable systemd-networkd-wait-online.service kvmd-janus.service \
+    && systemctl enable kvmd-janus-static.service
+
+# U-Boot uses a board-specific configuration; cmdline.txt is for pi-builder's cleanup checks.
+RUN echo 'root=LABEL=PIROOT ro rootwait console=tty1 console=ttyS2,1500000n8 fsck.repair=yes audit=0' > /boot/cmdline.txt \
+    && echo 'FIRST_BOOT=1' > /boot/pikvm.txt \
+    && echo "$WEBUI_ADMIN_PASSWD" | kvmd-htpasswd set --read-stdin admin

@@ -5,7 +5,7 @@
         | |   | || . \    \  /  | |  | |
         |_|   |_||_|\_\    \/   |_|  |_|
 
-    Welcome to PiKVM - The Open Source KVM over IP on Raspberry Pi
+    Welcome to PiKVM - The Open Source KVM over IP
     ____________________________________________________________________________
 
     The root filesystem of PiKVM is mounted in the read-only mode by default.

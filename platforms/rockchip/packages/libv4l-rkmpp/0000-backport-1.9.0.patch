@@ -1,0 +1,855 @@
+Backport upstream buffer handling changes through fde6cefcc3804777cfd9726304497e4b9ab70c9a.
+
+--- a/include/libv4l-rkmpp.h
++++ b/include/libv4l-rkmpp.h
+@@ -218,6 +218,8 @@
+  * @queue_mutex:	Mutex for buffer lists.
+  * @rkmpp_format:	Mpp format.
+  * @format:		V4L2 multi-plane format.
++ * @generation:		Bumped whenever the queue is reset or its buffers are
++ *			released.
+  */
+ struct rkmpp_buf_queue {
+ 	enum v4l2_memory memory;
+@@ -236,6 +238,8 @@
+ 
+ 	const struct rkmpp_fmt *rkmpp_format;
+ 	struct v4l2_pix_format_mplane format;
++
++	unsigned int generation;
+ };
+ 
+ /**
+@@ -298,6 +302,20 @@
+ 
+ 	void *data;
+ };
++
++/* The streaming flag is cleared with a release store outside any
++ * lock to wake the workers, so it must only be touched through
++ * these two helpers. */
++static inline bool rkmpp_is_streaming(const struct rkmpp_context *ctx)
++{
++	return __atomic_load_n(&ctx->mpp_streaming, __ATOMIC_ACQUIRE);
++}
++
++static inline void rkmpp_set_streaming(struct rkmpp_context *ctx,
++				       bool streaming)
++{
++	__atomic_store_n(&ctx->mpp_streaming, streaming, __ATOMIC_RELEASE);
++}
+ 
+ static inline
+ struct rkmpp_buf_queue *rkmpp_get_queue(struct rkmpp_context *ctx,
+--- a/src/libv4l-rkmpp-cpu.c
++++ b/src/libv4l-rkmpp-cpu.c
+@@ -6,7 +6,7 @@
+  *
+  *    MPP_FMT_YUV420SP         -> NV12    (identity)
+  *    MPP_FMT_YUV420SP_10BIT   -> NV12    (compact 10-bit -> NV12, take high 8 bits)
+- *    MPP_FMT_YUV422SP         -> NV12    (NV16 -> NV12, 2:1 horiz + 2:1 vert)
++ *    MPP_FMT_YUV422SP         -> NV12    (NV16 -> NV12, 2:1 vertical chroma average)
+  *    MPP_FMT_YUV422_YUYV      -> NV12    (YUYV -> NV12)
+  *
+  *  Slow on big frames (4K@30 takes ~25% of one A76) but correct. The
+@@ -31,9 +31,9 @@
+ #include "libv4l-rkmpp-convert.h"
+ 
+ /* MPP's reported frame size is unreliable for some layouts (e.g. NV16
+- * frames report 2.5 bytes/px while the decoder pool actually allocates
+- * the full 3.0). lseek(SEEK_END) on a dmabuf returns the real
+- * allocation size -- use that when it is larger. */
++ * frames report 2.5 bytes/px while only 2.0 are needed; the pool
++ * allocates the reported size). lseek(SEEK_END) on a dmabuf returns
++ * the real allocation size -- use that when it is larger. */
+ static size_t dmabuf_real_size(int fd, size_t reported)
+ {
+ 	off_t real = lseek(fd, 0, SEEK_END);
+@@ -86,12 +86,13 @@
+ 	y_size = hor_stride * ver_stride;
+ 	uv_size = y_size / 2;
+ 	dst_size = y_size + uv_size;
+-	/* NOTE for MPP_FMT_YUV422SP: rkvdec H.264 4:2:2 frames are NOT
+-	 * standard NV16. The chroma plane holds CbCr pairs at FULL width
+-	 * but HALF height (hor_stride pairs x ver_stride/2 rows), so the
+-	 * frame spans 2.0 bytes/px (Y 1.0 + chroma 1.0), not NV16's 3.0.
+-	 * Verified by dumping a frame and cross-checking against a
+-	 * software-decoded reference.
++	/* NOTE for MPP_FMT_YUV422SP: rkvdec H.264 4:2:2 output is
++	 * standard NV16 spanning 2.0 bytes/px (Y 1.0 + chroma 1.0),
++	 * verified bit-exact against a software-decoded reference on
++	 * RK3588; RK3576 behaves the same. MPP over-allocates the pool
++	 * buffer (2.5 bytes/px reported), the
++	 * chroma plane itself is hor_stride x ver_stride right behind
++	 * the luma plane.
+ 	 *
+ 	 * NOTE for MPP_FMT_YUV420SP_10BIT: the compact 10-bit packing
+ 	 * (4 samples in 5 bytes) spans 1.5 bytes/px (Y 1.0 + chroma
+@@ -105,10 +106,10 @@
+ 
+ 	/*
+ 	 * The size check must use the real allocation, not the reported
+-	 * frame size: for NV16 MPP reports 2.5 bytes/px but the pool
+-	 * allocates the full 3.0, and the chroma downsampler below reads
+-	 * every chroma row up to ver_stride. If the real allocation is
+-	 * genuinely too small, fail cleanly instead of faulting.
++	 * frame size: the reported size can exceed what the pool really
++	 * allocated, and the converters below read up to src_size bytes.
++	 * If the real allocation is genuinely too small, fail cleanly
++	 * instead of faulting.
+ 	 */
+ 	src_size_real = dmabuf_real_size(src->fd, src->size);
+ 	if (src_size_real < src_size || dst->size < dst_size) {
+@@ -204,11 +205,12 @@
+ 	}
+ 
+ 	case MPP_FMT_YUV422SP: {
+-		/* rkvdec H.264 "4:2:2": chroma pairs sit at FULL width
+-		 * but HALF height (hor_stride pairs x ver_stride/2 rows).
+-		 * Downsample into NV12: dst pair dx averages the src
+-		 * pairs of luma cols 2dx and 2dx+1 (bytes 4dx..4dx+3
+-		 * of chroma row y). */
++		/* rkvdec H.264 4:2:2 output is standard NV16: chroma
++		 * rows of hor_stride bytes, ver_stride rows, one row
++		 * per luma row. Verified bit-exact against a software
++		 * decode on RK3588 (same layout reported on RK3576).
++		 * Downsample to NV12: copy luma, average each vertical
++		 * pair of chroma rows. */
+ 		const uint8_t *sy = (const uint8_t *)src_y;
+ 		const uint8_t *sch = (const uint8_t *)src_y + y_size;
+ 		uint8_t *dy = (uint8_t *)dst_y;
+@@ -221,17 +223,13 @@
+ 			       hor_stride);
+ 		}
+ 		for (y = 0; y < height / 2; y++) {
+-			const uint8_t *r0 = sch + y * hor_stride * 2;
+-			uint32_t dx;
+-
+-			for (dx = 0; dx < width / 2; dx++) {
+-				uint32_t p0 = 4 * dx, p1 = 4 * dx + 2;
+-				uint32_t cb = ((uint32_t)r0[p0] + r0[p1] + 1) / 2;
+-				uint32_t cr = ((uint32_t)r0[p0 + 1] +
+-					       r0[p1 + 1] + 1) / 2;
+-				duv[y * hor_stride + 2 * dx]     = (uint8_t)cb;
+-				duv[y * hor_stride + 2 * dx + 1] = (uint8_t)cr;
+-			}
++			const uint8_t *r0 = sch + (2 * y) * hor_stride;
++			const uint8_t *r1 = r0 + hor_stride;
++			uint8_t *d = duv + y * hor_stride;
++
++			for (x = 0; x < hor_stride; x++)
++				d[x] = (uint8_t)(((uint32_t)r0[x] +
++						  r1[x] + 1) / 2);
+ 		}
+ 		ret = 0;
+ 		break;
+@@ -251,27 +249,24 @@
+ 						s[y * hor_stride * 2 + 2 * x];
+ 			}
+ 		}
+-		for (y = 0; y + 1 < ver_stride; y += 2) {
+-			for (x = 0; x + 1 < hor_stride; x += 2) {
+-				/* Cb is at +1, Cr is at +3 of each 4-byte pair */
+-				uint32_t cb00 = (y + 0) * hor_stride * 2 + 2 * x + 1;
+-				uint32_t cb01 = (y + 0) * hor_stride * 2 + 2 * (x + 1) + 1;
+-				uint32_t cb10 = (y + 1) * hor_stride * 2 + 2 * x + 1;
+-				uint32_t cb11 = (y + 1) * hor_stride * 2 + 2 * (x + 1) + 1;
+-				uint32_t cr00 = cb00 + 2;
+-				uint32_t cr01 = cb01 + 2;
+-				uint32_t cr10 = cb10 + 2;
+-				uint32_t cr11 = cb11 + 2;
+-				uint32_t cb = ((uint32_t)s[cb00] +
+-					       (uint32_t)s[cb01] +
+-					       (uint32_t)s[cb10] +
+-					       (uint32_t)s[cb11] + 2) / 4;
+-				uint32_t cr = ((uint32_t)s[cr00] +
+-					       (uint32_t)s[cr01] +
+-					       (uint32_t)s[cr10] +
+-					       (uint32_t)s[cr11] + 2) / 4;
+-				duv[(y / 2) * hor_stride + x]     = (uint8_t)cb;
+-				duv[(y / 2) * hor_stride + x + 1] = (uint8_t)cr;
++		for (y = 0; y < height / 2; y++) {
++			/* Cb sits at +1 and Cr at +3 of each 4-byte
++			 * pair, so step the row pointers by 4 bytes
++			 * per pair. Chroma is already at half the
++			 * horizontal resolution, so only the vertical
++			 * pair of rows is averaged; averaging columns
++			 * too would mix the Cb and Cr of neighboring
++			 * pairs. */
++			const uint8_t *r0 = s + (2 * y) * hor_stride * 2 + 1;
++			const uint8_t *r1 = r0 + hor_stride * 2;
++			uint8_t *d = duv + y * hor_stride;
++
++			for (x = 0; x < hor_stride / 2; x++) {
++				d[2 * x] = (uint8_t)(((uint32_t)r0[4 * x] +
++						      r1[4 * x] + 1) / 2);
++				d[2 * x + 1] =
++					(uint8_t)(((uint32_t)r0[4 * x + 2] +
++						   r1[4 * x + 2] + 1) / 2);
+ 			}
+ 		}
+ 		ret = 0;
+--- a/src/libv4l-rkmpp-dec.c
++++ b/src/libv4l-rkmpp-dec.c
+@@ -319,7 +319,7 @@
+ {
+ 	struct rkmpp_context *ctx = dec->ctx;
+ 
+-	if (!ctx->mpp_streaming)
++	if (!rkmpp_is_streaming(ctx))
+ 		return;
+ 
+ 	rkmpp_put_packets(dec);
+@@ -343,7 +343,7 @@
+ 	while (1) {
+ 		pthread_mutex_lock(&ctx->worker_mutex);
+ 
+-		while (!ctx->mpp_streaming)
++		while (!rkmpp_is_streaming(ctx))
+ 			pthread_cond_wait(&ctx->worker_cond,
+ 					  &ctx->worker_mutex);
+ 
+@@ -353,7 +353,10 @@
+ 		ret = ctx->mpi->decode_get_frame(ctx->mpp, &frame);
+ 
+ 		if (ret != MPP_OK || !frame) {
+-			if (ret != MPP_ERR_TIMEOUT)
++			/* The shutdown path clears mpp_streaming before
++			 * resetting MPP, so a failure right after the
++			 * reset is the expected wake-up, not an error. */
++			if (ret != MPP_ERR_TIMEOUT && rkmpp_is_streaming(ctx))
+ 				LOGE("failed to get frame\n");
+ 
+ 			pthread_mutex_unlock(&ctx->worker_mutex);
+@@ -366,7 +369,7 @@
+ 
+ 		pthread_mutex_lock(&ctx->ioctl_mutex);
+ 
+-		if (!ctx->mpp_streaming || !ctx->mpp_produced)
++		if (!rkmpp_is_streaming(ctx) || !ctx->mpp_produced)
+ 			goto next_locked;
+ 
+ 		/* Handle info change frame */
+@@ -429,10 +432,12 @@
+ 				bool got = false;
+ 				int waits;
+ 				struct timespec ts;
++				unsigned int gen = ctx->capture.generation;
+ 
+ 				for (waits = 0;
+ 				     waits < RKMPP_DEC_CVT_BUF_WAITS &&
+-				     ctx->mpp_streaming; waits++) {
++				     rkmpp_is_streaming(ctx) &&
++				     ctx->capture.generation == gen; waits++) {
+ 					if (mpp_buffer_get(
+ 						    ctx->capture.external_group,
+ 						    &tmp_buf,
+@@ -468,10 +473,23 @@
+ 					pthread_mutex_lock(&ctx->ioctl_mutex);
+ 				}
+ 
++				/*
++				 * A reset while ioctl_mutex was released handed
++				 * the raw buffer, with this thread's reference,
++				 * to the client; a REQBUFS also released it.
++				 * Either way it is no longer ours to put.
++				 */
++				if (ctx->capture.generation != gen) {
++					LOGV(2, "capture queue reset, drop frame(%lld)\n",
++					     mpp_frame_get_pts(frame));
++					goto next_locked;
++				}
++
+ 				if (!got) {
+ 					LOGV(2, "no free capture buf, drop frame(%lld)\n",
+ 					     mpp_frame_get_pts(frame));
+ 					mpp_buffer_put(buffer);
++					rkmpp_buffer_clr_locked(rkmpp_buffer);
+ 					goto next_locked;
+ 				}
+ 
+@@ -481,6 +499,7 @@
+ 					LOGE("invalid convert buffer index\n");
+ 					mpp_buffer_put(tmp_buf);
+ 					mpp_buffer_put(buffer);
++					rkmpp_buffer_clr_locked(rkmpp_buffer);
+ 					goto next_locked;
+ 				}
+ 
+@@ -496,6 +515,7 @@
+ 					    dec->video_info.ver_stride)) {
+ 					mpp_buffer_put(tmp_buf);
+ 					mpp_buffer_put(buffer);
++					rkmpp_buffer_clr_locked(rkmpp_buffer);
+ 					goto next_locked;
+ 				}
+ 
+@@ -642,7 +662,7 @@
+ 	LOGV(1, "dequeue resolution change event\n");
+ 
+ 	/* The chromium's stateful decoder needs a last buffer for flushing */
+-	if (ctx->mpp_streaming)
++	if (rkmpp_is_streaming(ctx))
+ 		rkmpp_try_send_eos(dec);
+ 
+ 	LEAVE();
+@@ -671,7 +691,7 @@
+ 	LOGV(1, "queue(%d) start streaming\n", *type);
+ 
+ 	/* Commit pending info change to mpp */
+-	if (ctx->mpp_streaming && dec->video_info.dirty &&
++	if (rkmpp_is_streaming(ctx) && dec->video_info.dirty &&
+ 	    *type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		LOGV(1, "send info change ready\n");
+ 
+@@ -680,7 +700,7 @@
+ 		dec->video_info.dirty = false;
+ 	}
+ 
+-	if (ctx->mpp_streaming)
++	if (rkmpp_is_streaming(ctx))
+ 		goto out;
+ 
+ 	LOGV(1, "mpp initializing for %s\n", ctx->output.rkmpp_format->name);
+@@ -788,7 +808,7 @@
+ 		dec->pending_eos = false;
+ 
+ 	/* Stop mpp streaming only when all queues stopped */
+-	if (ctx->mpp_streaming &&
++	if (rkmpp_is_streaming(ctx) &&
+ 	    !ctx->output.streaming && !ctx->capture.streaming)
+ 		rkmpp_streamoff(ctx);
+ out:
+--- a/src/libv4l-rkmpp-enc.c
++++ b/src/libv4l-rkmpp-enc.c
+@@ -288,7 +288,7 @@
+ 	while (1) {
+ 		pthread_mutex_lock(&ctx->worker_mutex);
+ 
+-		while (!ctx->mpp_streaming)
++		while (!rkmpp_is_streaming(ctx))
+ 			pthread_cond_wait(&ctx->worker_cond,
+ 					  &ctx->worker_mutex);
+ 
+@@ -335,7 +335,7 @@
+ 
+ 		pthread_mutex_lock(&ctx->ioctl_mutex);
+ 
+-		if (!ctx->mpp_streaming || !ctx->mpp_produced)
++		if (!rkmpp_is_streaming(ctx) || !ctx->mpp_produced)
+ 			goto next_locked;
+ 
+ 		pthread_mutex_lock(&ctx->capture.queue_mutex);
+@@ -708,7 +708,7 @@
+ 	LOGV(1, "queue(%d) start streaming\n", *type);
+ 
+ 	/* Start mpp streaming only when all queues started */
+-	if (ctx->mpp_streaming ||
++	if (rkmpp_is_streaming(ctx) ||
+ 	    !ctx->output.streaming || !ctx->capture.streaming)
+ 		goto out;
+ 
+@@ -881,7 +881,7 @@
+ 	     parms->parm.output.timeperframe.numerator,
+ 	     parms->parm.output.timeperframe.denominator);
+ 
+-	if (ctx->mpp_streaming &&
++	if (rkmpp_is_streaming(ctx) &&
+ 	    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 		LOGE("failed to apply framerate\n");
+ 		RETURN_ERR(errno, -1);
+@@ -1027,7 +1027,7 @@
+ 
+ 			LOGV(1, "header mode: %d\n", ctrl->value);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply header mode\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1038,7 +1038,7 @@
+ 			LOGV(1, "request keyframes: %d\n",
+ 			     enc->keyframe_requested);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to request keyframe\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1060,7 +1060,7 @@
+ 
+ 			LOGV(1, "bitrate mode: %d\n", ctrl->value);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply bitrate mode\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1070,7 +1070,7 @@
+ 			enc->bitrate = ctrl->value;
+ 			LOGV(1, "bitrate: %d\n", enc->bitrate);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply bitrate\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1092,7 +1092,7 @@
+ 			enc->max_qp = ctrl->value;
+ 			LOGV(1, "h264 max qp: %d\n", enc->max_qp);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_h264_cfg(enc) < 0) {
+ 				LOGE("failed to apply h264 max qp\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1102,7 +1102,7 @@
+ 			enc->min_qp = ctrl->value;
+ 			LOGV(1, "h264 min qp: %d\n", enc->min_qp);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_h264_cfg(enc) < 0) {
+ 				LOGE("failed to apply h264 min qp\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1119,7 +1119,7 @@
+ 
+ 			LOGV(1, "h264 profile: %d\n", enc->h264.profile);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_h264_cfg(enc) < 0) {
+ 				LOGE("failed to apply h264 profile\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1129,7 +1129,7 @@
+ 			enc->h264.level = ctrl->value;
+ 			LOGV(1, "h264 level: %d\n", enc->h264.level);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_h264_cfg(enc) < 0) {
+ 				LOGE("failed to apply h264 level\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1147,7 +1147,7 @@
+ 			enc->max_qp = ctrl->value;
+ 			LOGV(1, "vpx max qp: %d\n", enc->max_qp);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_vp8_cfg(enc) < 0) {
+ 				LOGE("failed to apply vpx max qp\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1157,7 +1157,7 @@
+ 			enc->min_qp = ctrl->value;
+ 			LOGV(1, "vpx min qp: %d\n", enc->min_qp);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_vp8_cfg(enc) < 0) {
+ 				LOGE("failed to apply vpx min qp\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1167,7 +1167,7 @@
+ 			enc->mb_rc = !!ctrl->value;
+ 			LOGV(1, "mb rc: %d\n", enc->mb_rc);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply mb bitrate control\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1177,7 +1177,7 @@
+ 			enc->gop_size = ctrl->value;
+ 			LOGV(1, "gop size: %d\n", enc->gop_size);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply gop size\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1188,7 +1188,7 @@
+ 			LOGV(1, "rc reaction coeff: %d\n",
+ 			     enc->rc_reaction_coeff);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply rc reaction coeff\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1198,7 +1198,7 @@
+ 			enc->fixed_bitrate = !!ctrl->value;
+ 			LOGV(1, "fixed bitrate: %d\n", enc->fixed_bitrate);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply fixed bitrate\n");
+ 				RETURN_ERR(errno, -1);
+@@ -1208,7 +1208,7 @@
+ 			enc->mjpeg.quality = ctrl->value;
+ 			LOGV(1, "jpeg quality: %d\n", enc->mjpeg.quality);
+ 
+-			if (ctx->mpp_streaming &&
++			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_mjpeg_cfg(enc) < 0) {
+ 				LOGE("failed to apply compression quality\n");
+ 				RETURN_ERR(errno, -1);
+--- a/src/libv4l-rkmpp-gpu.c
++++ b/src/libv4l-rkmpp-gpu.c
+@@ -72,14 +72,14 @@
+  * is a passthrough. Plain R16 plane imports of this buffer fail
+  * (EGL_BAD_MATCH), and reading it as P010 would be wrong anyway.
+  *
+- * NOTE on rkvdec H.264 4:2:2 (MPP_FMT_YUV422SP): despite the format
+- * name, the buffer layout is NOT standard NV16. Empirically (buffer
+- * dump cross-checked against a software-decoded reference frame):
++ * NOTE on rkvdec H.264 4:2:2 (MPP_FMT_YUV422SP): the buffer layout is
++ * standard NV16, verified bit-exact against a software-decoded
++ * reference frame on RK3588 (RK3576 reported the same, GitHub issue
++ * #35):
+  *   Y    @ 0,                hor_stride x ver_stride, 1 B/sample
+- *   CbCr @ hor_stride*ver_stride, pairs at FULL width, HALF height
+- *        (1920 pairs x 544 rows for 1080p), 2 B/pair, i.e. the chroma
+- *        is 4:2:2 horizontally but 4:2:0 vertically.
+- * MPP reports the frame size accordingly (2.5 B/px, not NV16's 3.0). */
++ *   CbCr @ hor_stride*ver_stride, hor_stride bytes per row,
++ *        ver_stride rows (one chroma row per luma row)
++ * MPP over-allocates the pool buffer (2.5 B/px reported, 2.0 needed). */
+ 
+ /*
+  * Direct plane render shaders.
+@@ -95,38 +95,59 @@
+  * import with hints); the dst planes need the BT.601 limited-range
+  * inverse (RGB -> Y and RGB -> Cb/Cr pairs). */
+ 
++/* Both plane shaders address dst pixels by index. GLSL ES 1.00 declares
++ * gl_FragCoord mediump, and Mesa on Mali evaluates it in fp16, which
++ * cannot hold pixel centres from 1024.5 on, so the index comes from the
++ * highp texcoord varying; u_vp is the viewport size in pixels. */
++
+ /* 8-bit Y: bit-exact texel copy at 1:1 */
+ static const char *fs_plane_y8 =
+ 	"precision highp float;\n"
++	"varying vec2 texcoord;\n"
+ 	"uniform sampler2D tex_y;\n"
+ 	"uniform vec2 t_step;\n"
++	"uniform vec2 u_vp;\n"
+ 	"void main() {\n"
+-	"   vec2 t = (floor(gl_FragCoord.xy) + 0.5) * t_step;\n"
++	"   vec2 t = (floor(texcoord * u_vp) + 0.5) * t_step;\n"
+ 	"   float v = texture2D(tex_y, t).r;\n"
+ 	"   gl_FragColor = vec4(v, v, v, 1.0);\n"
+ 	"}\n";
+ 
+-/* 8-bit UV (rkvdec 4:2:2 chroma): dst ABGR8888 texel (tx,ty) holds
+- * the two NV12 pairs for luma cols 4tx..4tx+3, taken from the 4:2:2
+- * chroma pairs of luma col 4tx and 4tx+2 (bytes 8tx..8tx+1 and
+- * 8tx+4..8tx+5 of the full-width chroma row): vec4(Cb(4tx), Cr(4tx),
+- * Cb(4tx+2), Cr(4tx+2)). NEAREST texel addressing for a bit-exact
+- * copy. */
++/* 8-bit UV (rkvdec 4:2:2 chroma, standard NV16): dst ABGR8888 texel
++ * (tx,ty) holds the two NV12 pairs for luma cols 4tx..4tx+3 and luma
++ * rows 2ty..2ty+1: the vertical average of the NV16 CbCr pairs at
++ * bytes 4tx..4tx+3 of chroma rows 2ty and 2ty+1. Each channel samples
++ * the same byte in both rows and averages: vec4(Cb(4tx), Cr(4tx),
++ * Cb(4tx+2), Cr(4tx+2)). Sampling uses texel centers, so the mapping
++ * is exact up to the +/-1 rounding of the average.
++ *
++ * Byte-order note (measured on RK3588, Mali BIF/G52 DDK): a vec4 store
++ * to the ABGR8888 attachment lands in the plane as [.a, .r, .g, .b],
++ * so the components are emitted rotated once (g, b, a, r) to make the
++ * plane bytes read Cb, Cr, Cb, Cr as NV12 needs. */
+ static const char *fs_plane_uv8 =
+ 	"precision highp float;\n"
++	"varying vec2 texcoord;\n"
+ 	"uniform sampler2D tex_c;\n"
+ 	"uniform vec2 c_step;\n"
++	"uniform vec2 u_vp;\n"
+ 	"void main() {\n"
+-	"   float bx = floor(gl_FragCoord.x) * 8.0;\n"
+-	"   float by = floor(gl_FragCoord.y) + 0.5;\n"
+-	"   float b0 = texture2D(tex_c, vec2((bx + 0.5) * c_step.x,\n"
+-	"       (by) * c_step.y)).r;\n"
+-	"   float b1 = texture2D(tex_c, vec2((bx + 1.5) * c_step.x,\n"
+-	"       (by) * c_step.y)).r;\n"
+-	"   float b2 = texture2D(tex_c, vec2((bx + 4.5) * c_step.x,\n"
+-	"       (by) * c_step.y)).r;\n"
+-	"   float b3 = texture2D(tex_c, vec2((bx + 5.5) * c_step.x,\n"
+-	"       (by) * c_step.y)).r;\n"
++	"   vec2 px = floor(texcoord * u_vp);\n"
++	"   float bx = px.x * 4.0;\n"
++	"   float y0 = px.y * 2.0 + 0.5;\n"
++	"   float y1 = y0 + 1.0;\n"
++	"   float b0 = 0.5 * (texture2D(tex_c, vec2((bx + 0.5) * c_step.x,\n"
++	"       y0 * c_step.y)).r + texture2D(tex_c, vec2((bx + 0.5) * c_step.x,\n"
++	"       y1 * c_step.y)).r);\n"
++	"   float b1 = 0.5 * (texture2D(tex_c, vec2((bx + 1.5) * c_step.x,\n"
++	"       y0 * c_step.y)).r + texture2D(tex_c, vec2((bx + 1.5) * c_step.x,\n"
++	"       y1 * c_step.y)).r);\n"
++	"   float b2 = 0.5 * (texture2D(tex_c, vec2((bx + 2.5) * c_step.x,\n"
++	"       y0 * c_step.y)).r + texture2D(tex_c, vec2((bx + 2.5) * c_step.x,\n"
++	"       y1 * c_step.y)).r);\n"
++	"   float b3 = 0.5 * (texture2D(tex_c, vec2((bx + 3.5) * c_step.x,\n"
++	"       y0 * c_step.y)).r + texture2D(tex_c, vec2((bx + 3.5) * c_step.x,\n"
++	"       y1 * c_step.y)).r);\n"
+ 	"   gl_FragColor = vec4(b0, b1, b2, b3);\n"
+ 	"}\n";
+ 
+@@ -347,7 +368,7 @@
+ 		{ 0, 0, 0x20203852 /* DRM_FORMAT_R8 */,
+ 		  hor_stride, ver_stride, hor_stride, 0,
+ 		  gctx.program_plane_y8, hor_stride, ver_stride },
+-		{ 0, 0, 0x34324142 /* AB24 */,
++		{ 0, 0, 0x34324241 /* DRM_FORMAT_ABGR8888 */,
+ 		  hor_stride / 4, ver_stride / 2, hor_stride, hor_stride * ver_stride,
+ 		  gctx.program_plane_uv8, hor_stride / 4, ver_stride / 2 },
+ 	};
+@@ -404,6 +425,8 @@
+ 	glBindFramebuffer(GL_FRAMEBUFFER, pass[0].fbo);
+ 	glViewport(0, 0, pass[0].dst_vw, pass[0].dst_vh);
+ 	glUseProgram(pass[0].program);
++	glUniform2f(glGetUniformLocation(pass[0].program, "u_vp"),
++		    pass[0].dst_vw, pass[0].dst_vh);
+ 	glUniform2f(glGetUniformLocation(pass[0].program, "t_step"),
+ 		    1.0f / hor_stride, 1.0f / ver_stride);
+ 	glActiveTexture(GL_TEXTURE0);
+@@ -421,9 +444,12 @@
+ 	glBindFramebuffer(GL_FRAMEBUFFER, pass[1].fbo);
+ 	glViewport(0, 0, pass[1].dst_vw, pass[1].dst_vh);
+ 	glUseProgram(pass[1].program);
+-	/* c_step: the 422 chroma byte grid is 2*hor_stride bytes wide. */
++	glUniform2f(glGetUniformLocation(pass[1].program, "u_vp"),
++		    pass[1].dst_vw, pass[1].dst_vh);
++	/* c_step: the NV16 chroma plane is hor_stride bytes wide and
++	 * ver_stride rows tall (one chroma row per luma row). */
+ 	glUniform2f(glGetUniformLocation(pass[1].program, "c_step"),
+-		    1.0f / (2.0f * hor_stride), 2.0f / ver_stride);
++		    1.0f / hor_stride, 1.0f / ver_stride);
+ 	glActiveTexture(GL_TEXTURE0);
+ 	glBindTexture(GL_TEXTURE_2D, gctx.src_tex[1]);
+ 	{
+@@ -547,14 +573,16 @@
+ 		pp[1] = hor_stride;     off[1] = hor_stride * ver_stride;
+ 		break;
+ 	case MPP_FMT_YUV422SP:
+-		/* rkvdec H.264 4:2:2: chroma pairs at FULL width but
+-		 * HALF height; row = hor_stride pairs = 2*hs bytes. */
++		/* rkvdec H.264 4:2:2 output is standard NV16: chroma
++		 * rows of hor_stride bytes, ver_stride rows (verified
++		 * bit-exact against a software decode on RK3588). One
++		 * chroma texel == one CbCr byte. */
+ 		fcc[0] = 0x20203852; /* DRM_FORMAT_R8 */
+ 		pw[0] = hor_stride;     ph[0] = ver_stride;
+ 		pp[0] = hor_stride;     off[0] = 0;
+ 		fcc[1] = 0x20203852; /* DRM_FORMAT_R8 */
+-		pw[1] = hor_stride * 2; ph[1] = ver_stride / 2;
+-		pp[1] = hor_stride * 2; off[1] = hor_stride * ver_stride;
++		pw[1] = hor_stride;     ph[1] = ver_stride;
++		pp[1] = hor_stride;     off[1] = hor_stride * ver_stride;
+ 		break;
+ 	default:
+ 		LOGE("gpu: unsupported src fmt %d\n", fmt);
+@@ -614,21 +642,30 @@
+ 			int uu  = ((-38 * r -  74 * g + 112 * b + 128) >> 8) + 128;
+ 			int vv  = ((112 * r -  94 * g -  18 * b + 128) >> 8) + 128;
+ 			dy[y * w + x] = (uint8_t)(yy < 0 ? 0 : yy > 255 ? 255 : yy);
+-			if ((y & 1) == 0 && (x & 1) == 0) {
+-				duv[(y / 2) * w + x]     = (uint8_t)(uu < 0 ? 0 : uu > 255 ? 255 : uu);
+-				duv[(y / 2) * w + x + 1] = (uint8_t)(vv < 0 ? 0 : vv > 255 ? 255 : vv);
++			if ((y & 1) == 1 && (x & 1) == 0) {
++				/* dst chroma row y / 2: average rgb
++				 * rows y - 1 and y, per column. */
++				const uint8_t *q = p - src_stride;
++				int rq = q[0], gq = q[1], bq = q[2];
++				int uu2 = ((-38 * rq - 74 * gq + 112 * bq + 128) >> 8) + 128;
++				int vv2 = ((112 * rq - 94 * gq - 18 * bq + 128) >> 8) + 128;
++				int cu = (uu2 + uu + 1) / 2;
++				int cv = (vv2 + vv + 1) / 2;
++
++				duv[(y / 2) * w + x]     = (uint8_t)(cu < 0 ? 0 : cu > 255 ? 255 : cu);
++				duv[(y / 2) * w + x + 1] = (uint8_t)(cv < 0 ? 0 : cv > 255 ? 255 : cv);
+ 			}
+ 		}
+ 	}
+ }
+ 
+-int rkmpp_dec_convert_gpu(struct rkmpp_context *ctx,
+-			  struct rkmpp_buffer *src,
+-			  struct rkmpp_buffer *dst,
+-			  MppFrameFormat src_fmt,
+-			  MppFrameFormat dst_fmt,
+-			  uint32_t width, uint32_t height,
+-			  uint32_t hor_stride, uint32_t ver_stride)
++static int gpu_convert(struct rkmpp_context *ctx,
++		       struct rkmpp_buffer *src,
++		       struct rkmpp_buffer *dst,
++		       MppFrameFormat src_fmt,
++		       MppFrameFormat dst_fmt,
++		       uint32_t width, uint32_t height,
++		       uint32_t hor_stride, uint32_t ver_stride)
+ {
+ 	bool use_c10;
+ 	uint8_t *rgba = NULL;
+@@ -777,7 +814,10 @@
+ 	return -ENOTSUP;
+ }
+ 
+-#else /* !HAVE_GPU */
++/* gctx is one EGL context for the whole process, and each decoder
++ * converts on its own thread: a context can only be current on one
++ * thread at a time. */
++static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ int rkmpp_dec_convert_gpu(struct rkmpp_context *ctx,
+ 			  struct rkmpp_buffer *src,
+@@ -787,6 +827,25 @@
+ 			  uint32_t width, uint32_t height,
+ 			  uint32_t hor_stride, uint32_t ver_stride)
+ {
++	int ret;
++
++	pthread_mutex_lock(&gpu_lock);
++	ret = gpu_convert(ctx, src, dst, src_fmt, dst_fmt,
++			  width, height, hor_stride, ver_stride);
++	pthread_mutex_unlock(&gpu_lock);
++	return ret;
++}
++
++#else /* !HAVE_GPU */
++
++int rkmpp_dec_convert_gpu(struct rkmpp_context *ctx,
++			  struct rkmpp_buffer *src,
++			  struct rkmpp_buffer *dst,
++			  MppFrameFormat src_fmt,
++			  MppFrameFormat dst_fmt,
++			  uint32_t width, uint32_t height,
++			  uint32_t hor_stride, uint32_t ver_stride)
++{
+ 	(void)ctx; (void)src; (void)dst;
+ 	(void)width; (void)height; (void)hor_stride; (void)ver_stride;
+ 	LOGE("format conversion (mpp fmt %d -> %d) requested but built without GPU\n",
+--- a/src/libv4l-rkmpp.c
++++ b/src/libv4l-rkmpp.c
+@@ -12,6 +12,9 @@
+  *  GNU General Public License for more details.
+  */
+ 
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include <fcntl.h>
+ #include <sys/epoll.h>
+ #include <sys/eventfd.h>
+@@ -87,6 +90,8 @@
+ {
+ 	unsigned int i;
+ 
++	queue->generation++;
++
+ 	if (!queue->num_buffers)
+ 		return;
+ 
+@@ -115,6 +120,8 @@
+ 	unsigned int i;
+ 
+ 	ENTER();
++
++	queue->generation++;
+ 
+ 	/* Hand over all buffers to userspace */
+ 	pthread_mutex_lock(&queue->queue_mutex);
+@@ -758,7 +765,7 @@
+ 
+ void rkmpp_streamon(struct rkmpp_context *ctx)
+ {
+-	if (ctx->mpp_streaming)
++	if (rkmpp_is_streaming(ctx))
+ 		return;
+ 
+ 	ENTER();
+@@ -769,7 +776,7 @@
+ 	pthread_mutex_lock(&ctx->worker_mutex);
+ 	ctx->pausing = false;
+ 	ctx->mpp_produced = false;
+-	ctx->mpp_streaming = true;
++	rkmpp_set_streaming(ctx, true);
+ 	pthread_cond_signal(&ctx->worker_cond);
+ 	pthread_mutex_unlock(&ctx->worker_mutex);
+ 
+@@ -778,19 +785,31 @@
+ 
+ void rkmpp_streamoff(struct rkmpp_context *ctx)
+ {
+-	if (!ctx->mpp_streaming)
++	if (!rkmpp_is_streaming(ctx))
+ 		return;
+ 
+ 	ENTER();
+ 
+-	LOGV(1, "mpp stop streaming\n");
+-
+-	pthread_mutex_lock(&ctx->worker_mutex);
+-	ctx->mpp_streaming = false;
+-
++	/* Wake decode_get_frame/encode_get_packet first: the worker may
++	 * hold worker_mutex inside an unbounded internal MPP wait that
++	 * reset alone does not always wake, so the flag must be cleared
++	 * and MPP reset before taking the lock. */
++	rkmpp_set_streaming(ctx, false);
+ 	ctx->mpi->reset(ctx->mpp);
+-	mpp_destroy(ctx->mpp);
+-	pthread_mutex_unlock(&ctx->worker_mutex);
++
++	/* Bounded wait: if the worker stays stuck inside MPP, take the
++	 * -ETIMEDOUT exit and let the caller leak the MPP instance
++	 * instead of deadlocking.  Only safe at teardown. */
++	struct timespec ts;
++	clock_gettime(CLOCK_REALTIME, &ts);
++	ts.tv_sec += 2;
++	int ret = pthread_mutex_timedlock(&ctx->worker_mutex, &ts);
++	if (ret == 0) {
++		mpp_destroy(ctx->mpp);
++		pthread_mutex_unlock(&ctx->worker_mutex);
++	} else {
++		LOGE("worker stuck (%d), leaking mpp on teardown\n", ret);
++	}
+ 
+ 	LEAVE();
+ }
+@@ -1087,19 +1106,31 @@
+ 	LOGV(1, "ctx(%p): closing plugin\n", (void *)ctx);
+ 
+ 	if (ctx->worker_thread) {
++		/* Stop MPP the way STREAMOFF does before cancelling the
++		 * worker: the worker may be blocked in decode_get_frame
++		 * holding MPP's mutex, and a cancelled thread re-acquires
++		 * that mutex before unwinding -- resetting MPP afterwards
++		 * would deadlock on a mutex owned by a dead thread.
++		 *
++		 * Even then the worker can stay stuck inside an MPP wait
++		 * that neither reset nor cancellation wakes (the drain-
++		 * state get_frame wait ignores its timeout).  close() must
++		 * never hang, so give the join a bounded window and, on
++		 * timeout, detach and abandon the worker -- the leaked
++		 * thread and MPP instance are reclaimed at process exit. */
++		rkmpp_streamoff(ctx);
+ 		pthread_cancel(ctx->worker_thread);
+-		pthread_join(ctx->worker_thread, NULL);
++		struct timespec ts;
++		clock_gettime(CLOCK_REALTIME, &ts);
++		ts.tv_sec += 1;
++		if (pthread_timedjoin_np(ctx->worker_thread, NULL, &ts))
++			pthread_detach(ctx->worker_thread);
+ 	}
+ 
+ 	if (ctx->is_decoder)
+ 		rkmpp_dec_deinit(ctx->data);
+ 	else
+ 		rkmpp_enc_deinit(ctx->data);
+-
+-	if (ctx->mpp_streaming) {
+-		ctx->mpi->reset(ctx->mpp);
+-		mpp_destroy(ctx->mpp);
+-	}
+ 
+ 	rkmpp_destroy_buffers(&ctx->output);
+ 

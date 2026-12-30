@@ -1,0 +1,6 @@
+# Authorize only the reviewed PiKVM signing key. No keyserver in the build.
+ARG ARCH_PIKVM_REPO_BOARD
+RUN pacman-key --add /locked/pikvm.asc \
+    && pacman-key --lsign-key 96A0415884D9F1B9AD9C00E9912C773ABBD1B584 \
+    && printf '\n[pikvm]\nInclude = /etc/pacman.d/pikvm\n' >> /etc/pacman.conf \
+    && printf 'Server = file:///locked/repo/pikvm\nSigLevel = Required DatabaseOptional\n' > /etc/pacman.d/pikvm

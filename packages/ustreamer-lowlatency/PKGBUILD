@@ -1,0 +1,52 @@
+source "$startdir/../versions.env"
+pkgname=ustreamer-lowlatency
+pkgver=$USTREAMER_VERSION
+pkgrel=$USTREAMER_PKGREL
+pkgdesc='PiKVM private capture executable with latest-frame delivery and fast signal recovery'
+arch=(aarch64)
+url=https://github.com/pikvm/ustreamer
+license=(GPL-3.0-or-later)
+_janusver=$(awk '$1=="janus-gateway-pikvm" {print $2}' /arch-packages.lock)
+depends=(libbsd libevent libjpeg-turbo "janus-gateway-pikvm=$_janusver" alsa-lib opus speexdsp)
+options=(!debug)
+source=("ustreamer-$USTREAMER_TAG.tar.gz" live.patch playout.patch rate.h test-queue.c)
+sha256sums=("$USTREAMER_SHA256"
+            ea84df78029077a48538522e1c398f8bf0c8437c2d2f81eb84c23b05a72caac0
+            39ac44276c47b16255409424418befd97f4ebcd92fc20784b6d3d62c8286eeb2
+            820c41bce7b4aebfc2a6c94294bf30eea9b28aff445121645aa622bb652b93f1
+            0ffda0b05e8867d9c912c7aa758f19698f0a493c5c55b229ff662994fd465add)
+
+prepare() {
+  [[ $USTREAMER_TAG == "v$pkgver" ]]
+  patch -d "ustreamer-$pkgver" -p1 --fuzz=0 < live.patch
+  patch -d "ustreamer-$pkgver" -p1 --fuzz=0 < playout.patch
+  cp rate.h "ustreamer-$pkgver/src/ustreamer/"
+  # Extract only the locked Janus/audio SDK. Installing the full server
+  # in the build container would bring in its entire runtime closure.
+  local name repo hash file
+  mkdir sdk
+  for name in janus-gateway-pikvm alsa-lib opus speexdsp; do
+    read -r repo hash file < <(awk -v n="$name" '$1==n {print $3,$4,$5}' /arch-packages.lock)
+    echo "$hash  /archives/$repo/$file" | sha256sum -c -
+    bsdtar -C sdk -xf "/archives/$repo/$file" usr/include usr/lib
+  done
+}
+
+build() {
+  make -C "ustreamer-$pkgver" apps
+  local sdk="$srcdir/sdk/usr"
+  PKG_CONFIG_PATH="$sdk/lib/pkgconfig" CFLAGS="-I$sdk/include $CFLAGS" \
+    LDFLAGS="-L$sdk/lib $LDFLAGS" make -C "ustreamer-$pkgver" janus
+}
+
+check() {
+  local libs="ustreamer-$pkgver/src/libs"
+  cc -std=c17 -D_GNU_SOURCE -iquote "$libs" -pthread test-queue.c "$libs/queue.c" -lm -o test-queue
+  ./test-queue
+  "ustreamer-$pkgver/ustreamer" --version | grep -F "$pkgver"
+}
+
+package() {
+  install -Dm755 "ustreamer-$pkgver/janus/libjanus_ustreamer.so" "$pkgdir/usr/lib/pikvm/libjanus_ustreamer.so"
+  install -Dm755 "ustreamer-$pkgver/src/ustreamer.bin" "$pkgdir/usr/lib/pikvm/ustreamer"
+}

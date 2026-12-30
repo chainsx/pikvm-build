@@ -1,0 +1,16 @@
+source "$startdir/../versions.env"
+pkgname=kvmd-platform-station-p2-rk628d
+pkgver=$STATION_PLATFORM_VERSION
+pkgrel=$STATION_PLATFORM_PKGREL
+pkgdesc='PiKVM Station P2 RK628D capture, USB gadget and hardware encoder configuration'
+depends=("linux-firefly-rk35xx=$FIREFLY_KERNEL_VERSION-$FIREFLY_KERNEL_PKGREL")
+_model='Station P2 RK628D'
+_pst_mib=272
+_root_mib=400
+source=(platform modules-load.conf 99-kvmd.rules)
+sha256sums=(
+  0abf0a5f52740371c75f3da7069140484e3a45b4800bdacc4854b252a3c569eb
+  018c86de019dff10435db2d3c360dd0d847a19e6d4d4b3ed4b42b4c876a425ba
+  392134c491bdb69ef7ed41c101159e231411c21c8ba2965e94c2e21a65688ca9
+)
+source "$startdir/../platform.inc"

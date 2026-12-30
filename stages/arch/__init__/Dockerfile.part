@@ -1,0 +1,2 @@
+# The shared offline base already initialized pacman and masked build-only hooks.
+RUN test -s /locked/arch-packages.lock

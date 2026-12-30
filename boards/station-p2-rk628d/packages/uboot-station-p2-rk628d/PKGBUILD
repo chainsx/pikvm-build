@@ -1,0 +1,18 @@
+source "$startdir/../versions.env"
+pkgname=uboot-station-p2-rk628d
+pkgver=$FIREFLY_UBOOT_VERSION
+pkgrel=$FIREFLY_UBOOT_PKGREL
+pkgdesc='Firefly Station P2 RK628D SD loader and U-Boot FIT (no automatic raw disk writes)'
+arch=(aarch64)
+license=(GPL-2.0-or-later LicenseRef-Rockchip)
+options=(!strip !debug)
+source=(u-boot-rockchip.bin rkbin.LICENSE)
+sha256sums=()
+for _file in "${source[@]}"; do
+  sha256sums+=("$(awk -v f="$_file" '$2==f {print $1}' "$startdir/../firmware.sha256")")
+done
+
+package() {
+  install -Dm644 -t "$pkgdir/usr/lib/u-boot/station-p2-rk628d" u-boot-rockchip.bin
+  install -Dm644 rkbin.LICENSE "$pkgdir/usr/share/licenses/$pkgname/rkbin.LICENSE"
+}

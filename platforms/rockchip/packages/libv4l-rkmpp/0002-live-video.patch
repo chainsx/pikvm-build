@@ -1,0 +1,76 @@
+--- a/src/libv4l-rkmpp-enc.c
++++ b/src/libv4l-rkmpp-enc.c
+@@ -71,6 +71,15 @@
+ 		.depth = { 16 },
+ 	},
+ 	{
++		/* uStreamer draws its disconnected HDMI slate in packed RGB. */
++		.name = "RGB24",
++		.fourcc = V4L2_PIX_FMT_RGB24,
++		.num_planes = 1,
++		.type = MPP_VIDEO_CodingNone,
++		.format = MPP_FMT_RGB888,
++		.depth = { 24 },
++	},
++	{
+ 		.name = "H.264",
+ 		.fourcc = V4L2_PIX_FMT_H264,
+ 		.num_planes = 1,
+@@ -530,7 +539,8 @@
+ 			    enc->h264.profile == MPP_H264_PROFILE_HIGH);
+ 	mpp_enc_cfg_set_s32(cfg, "h264:cabac_en",
+ 			    enc->h264.profile != MPP_H264_PROFILE_BASELINE);
+-	mpp_enc_cfg_set_s32(cfg, "h264:cabac_idc", 0);
++	mpp_enc_cfg_set_s32(cfg, "h264:cabac_idc",
++			    enc->h264.profile == MPP_H264_PROFILE_BASELINE ? -1 : 0);
+ 
+ 	mpp_enc_cfg_set_s32(cfg, "h264:qp_max", enc->max_qp ? enc->max_qp : 28);
+ 	mpp_enc_cfg_set_s32(cfg, "h264:qp_min", enc->min_qp ? enc->min_qp : 4);
+@@ -684,6 +694,15 @@
+ 		fmt->plane_fmt[0].bytesperline;
+ 
+ 	mpp_enc_cfg_set_s32(cfg, "prep:format", rkmpp_fmt->format);
++	/* Preserve the capture bridge's full-range BT.601 samples in H.264.
++	 * Without VUI, HD players assume limited range and clip desktop text. */
++	if (enc->type == H264 && rkmpp_fmt->fourcc == V4L2_PIX_FMT_YUYV &&
++	    fmt->colorspace == V4L2_COLORSPACE_JPEG) {
++		mpp_enc_cfg_set_s32(cfg, "prep:range", MPP_FRAME_RANGE_JPEG);
++		mpp_enc_cfg_set_s32(cfg, "prep:colorspace", MPP_FRAME_SPC_SMPTE170M);
++		mpp_enc_cfg_set_s32(cfg, "prep:colorprim", MPP_FRAME_PRI_BT709);
++		mpp_enc_cfg_set_s32(cfg, "prep:colortrc", MPP_FRAME_TRC_IEC61966_2_1);
++	}
+ 	mpp_enc_cfg_set_s32(cfg, "prep:width", enc->width);
+ 	mpp_enc_cfg_set_s32(cfg, "prep:height", enc->height);
+ 	mpp_enc_cfg_set_s32(cfg, "prep:hor_stride", enc->hstride);
+@@ -712,6 +731,7 @@
+ 	MppEncRcMode rc_mode;
+ 	MPP_RET ret;
+ 	int bitrate;
++	int fps = enc->numerator;
+ 
+ 	if (mpp_enc_cfg_init(&cfg)) {
+ 		LOGE("failed to init enc config\n");
+@@ -739,13 +759,20 @@
+ 
+ 	mpp_enc_cfg_set_s32(cfg, "rc:mode", rc_mode);
+ 
+-	mpp_enc_cfg_set_u32(cfg, "rc:max_reenc_times", 1);
++	/* Never hold a live frame for a second encoding pass. */
++	mpp_enc_cfg_set_u32(cfg, "rc:max_reenc_times", 0);
++
++	/* uStreamer boost requests 60/1 even for the 30 Hz UHD input.
++	 * Budget bits per frame without throttling capture or delivery. */
++	if (enc->type == H264 && enc->width == 3840 && enc->height == 2160 &&
++	    fps == 60 && enc->denominator == 1)
++		fps = 30;
+ 
+ 	mpp_enc_cfg_set_s32(cfg, "rc:fps_in_flex", 0);
+-	mpp_enc_cfg_set_s32(cfg, "rc:fps_in_num", enc->numerator);
++	mpp_enc_cfg_set_s32(cfg, "rc:fps_in_num", fps);
+ 	mpp_enc_cfg_set_s32(cfg, "rc:fps_in_denorm", enc->denominator);
+ 	mpp_enc_cfg_set_s32(cfg, "rc:fps_out_flex", 0);
+-	mpp_enc_cfg_set_s32(cfg, "rc:fps_out_num", enc->numerator);
++	mpp_enc_cfg_set_s32(cfg, "rc:fps_out_num", fps);
+ 	mpp_enc_cfg_set_s32(cfg, "rc:fps_out_denorm", enc->denominator);
+ 
+ 	/* Use gop(1) for keyframe requests */

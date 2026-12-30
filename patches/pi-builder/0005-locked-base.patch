@@ -1,0 +1,67 @@
+--- a/Makefile
++++ b/Makefile
+@@ -221,10 +221,9 @@
+ 	rm -rf $(_BUILD_DIR)
+ 	mkdir -p $(_BUILD_DIR)
+-	ln base/$(_OS_BOARD_ARCH).tar $(_BUILD_DIR)
+ 	cp -a stages/common $(_BUILD_DIR)/stages
+ 	cp -a stages/$(OS)/* $(_BUILD_DIR)/stages
+ 	#
+-	echo 'FROM scratch' > $(_dest)
+-	echo 'ADD $(_OS_BOARD_ARCH).tar /' >> $(_dest)
++	$(call notempty,ARCH_IMAGE)
++	echo 'FROM $(ARCH_IMAGE)' > $(_dest)
+ 	#
+ 	if [ $(__HOST_ARCH) = x86_64 ]; then \
+--- a/toolbox/Makefile
++++ b/toolbox/Makefile
+@@ -43,5 +43,5 @@
+ 			--rm \
+ 			--tag $(_TOOLBOX_IMAGE) \
+-			--build-arg "ARCH_DIST_REPO_URL=$(ARCH_DIST_REPO_URL)" \
++			--network=none --build-arg "ARCH_IMAGE=$(ARCH_IMAGE)" \
+ 			$(if $(call optbool,$(NC)),--no-cache,) \
+ 		.
+--- a/toolbox/Dockerfile.aarch64
++++ b/toolbox/Dockerfile.aarch64
+@@ -1,13 +1,2 @@
+-FROM scratch
+-ADD %BASE_ROOTFS_TAR% /
+-
+-RUN mkdir -p /etc/pacman.d/hooks \
+-	&& ln -s /dev/null /etc/pacman.d/hooks/30-systemd-tmpfiles.hook
+-
+-RUN sed -i -e "s|^HOOKS=.*|HOOKS=(base udev block filesystems)|g" /etc/mkinitcpio.conf
+-
+-ARG ARCH_DIST_REPO_URL
+-ENV ARCH_DIST_REPO_URL=$ARCH_DIST_REPO_URL
+-RUN echo "Server = $ARCH_DIST_REPO_URL/\$arch/\$repo" > /etc/pacman.d/mirrorlist \
+-	&& pacman-key --init \
+-	&& pacman-key --populate archlinuxarm
++ARG ARCH_IMAGE
++FROM ${ARCH_IMAGE}
+--- a/toolbox/Dockerfile.common
++++ b/toolbox/Dockerfile.common
+@@ -1,21 +1,3 @@
+-RUN sed -i -e "s/^CheckSpace/#!!!CheckSpace/g" /etc/pacman.conf
+-RUN sed -i -e "s/^#DisableSandbox/DisableSandbox/g" /etc/pacman.conf
+-
+-RUN pacman --noconfirm --ask=4 -Syu \
+-	&& pacman --needed --noconfirm --ask=4 -S \
+-		openssl \
+-		p11-kit \
+-		archlinux-keyring \
+-		ca-certificates \
+-		ca-certificates-mozilla \
+-		ca-certificates-utils \
+-		arp-scan \
+-		python \
+-		python-dask \
+-		parted \
+-		dosfstools \
+-		rsync \
+-		xz \
+-	&& rm -rf /var/cache/pacman/pkg/*
++RUN bash /locked/targets.sh toolbox && rm -rf /locked
+ 
+ RUN mkdir /tools

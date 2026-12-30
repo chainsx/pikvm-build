@@ -1,0 +1,6 @@
+# Rockchip MPP encoder and DMA-BUF heaps are consumed by ustreamer as kvmd.
+SUBSYSTEM=="mpp_class", KERNEL=="mpp_service", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system*", GROUP="video", MODE="0660"
+# The BSP keeps this encoder at 297 MHz even under UHD load. Select the
+# normal 400 MHz OPP; runtime PM still suspends it between sessions.
+ACTION=="add", SUBSYSTEM=="devfreq", KERNEL=="fdf40000.rkvenc", TEST=="governor", ATTR{governor}="performance"

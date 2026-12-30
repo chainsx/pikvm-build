@@ -1,0 +1,738 @@
+Backport ZERO 3 capture and packed YUYV fixes through b355e8edb42e742326fa27e28b2749415b549acd.
+
+diff --git a/dkms/lt6911c-0.6/lt6911c.c b/dkms/lt6911c-0.6/lt6911c.c
+index d3c724f..4df0f3a 100644
+--- a/dkms/lt6911c-0.6/lt6911c.c
++++ b/dkms/lt6911c-0.6/lt6911c.c
+@@ -2,8 +2,9 @@
+ /*
+  * LT6911C HDMI receiver on the Radxa ZERO 3, Rockchip vendor kernel 6.1.
+  * Timing register layout from Allwinner lt6911c_mipi.c. The board's
+- * firmware owns HDMI EDID, mode changes and the four-lane CSI transmitter.
++ * firmware supplies the HDMI timings and controls the CSI transmitter.
+  */
++#include <linux/crc32.h>
+ #include <linux/delay.h>
+ #include <linux/gcd.h>
+ #include <linux/gpio/consumer.h>
+@@ -19,25 +20,30 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-dv-timings.h>
+ #include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
+ #include <media/v4l2-fwnode.h>
+ 
+ #define LT_ID               0x1605
+-#define LT_CODE             MEDIA_BUS_FMT_UYVY8_2X8
++#define LT_CODE             MEDIA_BUS_FMT_YUYV8_2X8
+ #define LT_LANES            4
+ #define LT_GATE             0x80ee
++#define LT_HPD              0xc006
++#define LT_HPD_ASSERT       BIT(3)
++#define LT_EDID_CTRL        0xc08e
++#define LT_EDID_FIFO        0x90
++#define LT_EDID_SIZE        128
++/* Wait for the J2 panel EDID to replace the boot ROM's LONTIUM data. */
++#define LT_FW_EDID_MS       200
++#define LT_RECOVERY_HPD_MS  4200
+ #define LT_RX_LOCK          0xb8b0
+ #define LT_TIMING_BASE      0xd286
+ #define LT_TX_BASE          0xc200
+ #define LT_CSI_YUV422_8     0x1e
+ #define LT_POLL_MS          600
+-#define LT_ACTIVE_POLL_MS   1000
++#define LT_SOF_CHECK_MS     100
+ #define LT_SEARCH_MS        200
+ #define LT_MAX_REUSE_MS     1500
+-#define LT_RELOCK_GUARD_MS  350
+-#define LT_MIN_GUARD_MS     16
+-#define LT_MAX_GUARD_MS     120
+-#define LT_MIN_SETTLE_MS    8
+-#define LT_MAX_SETTLE_MS    80
++#define LT_TX_RESYNC_MS     400
+ 
+ struct lt6911c {
+ 	struct v4l2_subdev sd;
+@@ -51,15 +57,18 @@ struct lt6911c {
+ 	unsigned int num_modes;
+ 	s64 link_rates[2];
+ 	bool streaming;
++	bool reset_held;
+ 	struct i2c_client *client;
+ 	struct gpio_desc *reset;
+-	unsigned long stable_after;
+ 	unsigned long retry_after;
+ 	unsigned long unlock_since;
+ 	struct v4l2_mbus_config_mipi_csi2 bus;
+ 	s64 link_freq;
+ 	struct mutex lock; /* Protect bank selection, host access and signal state. */
+ 	struct delayed_work poll;
++	struct v4l2_fh sof;
++	u64 last_sof;
++	bool saw_frame;
+ 	struct v4l2_dv_timings timings;
+ 	int signal_error;
+ 	unsigned long last_read;
+@@ -73,30 +82,149 @@ struct lt6911c {
+  * for SRGGB10, rejects that output against LT6911C's UYVY input, and leaves
+  * cif_fmt_out NULL. A later VIDIOC_REQBUFS then dereferences that pointer in
+  * rkcif_queue_setup. Scope this small compatibility hook to a board where an
+- * LT6911C instance is bound. It changes only the vendor's synthetic default
+- * SRGGB10 request to the actual UYVY output. Applications may still negotiate
+- * the same format through the normal VIDIOC_S_FMT ioctl.
++ * LT6911C instance is bound. The RKCIF conversion path is also the reliable
++ * path for this bridge on RK3566. Keep the queue on packed YUYV instead of
++ * advertising NV12 to OneKVM, whose RKMPP DMA importer assumes a padded NV12
++ * layout that this capture allocation does not provide. The LT6911C CSI
++ * stream is UYVY on the wire, while the YUYV media-bus code makes RKCIF apply
++ * its packed-byte reorder before DMA, so userspace receives the YUYV order
++ * expected by RKMPP.
+  */
+ static atomic_t lt_instances = ATOMIC_INIT(0);
++static const struct v4l2_subdev_ops lt_ops;
+ 
+ #if IS_ENABLED(CONFIG_KPROBES)
+-static int lt_rkcif_set_fmt_pre(struct kprobe *kp, struct pt_regs *regs)
++static void lt_normalize_pixm(struct v4l2_pix_format_mplane *pixm)
+ {
+-	struct v4l2_pix_format_mplane *pixm;
++	if (!pixm)
++		return;
++	if (pixm->pixelformat == V4L2_PIX_FMT_SRGGB10 ||
++	    pixm->pixelformat == V4L2_PIX_FMT_NV12 ||
++	    pixm->pixelformat == V4L2_PIX_FMT_NV21 ||
++	    pixm->pixelformat == V4L2_PIX_FMT_NV16 ||
++	    pixm->pixelformat == V4L2_PIX_FMT_NV61 ||
++	    pixm->pixelformat == V4L2_PIX_FMT_UYVY)
++		pixm->pixelformat = V4L2_PIX_FMT_YUYV;
++}
+ 
+-	if (!atomic_read(&lt_instances))
+-		return 0;
+-	pixm = (struct v4l2_pix_format_mplane *)regs->regs[1];
+-	if (pixm && pixm->pixelformat == V4L2_PIX_FMT_SRGGB10)
+-		pixm->pixelformat = V4L2_PIX_FMT_UYVY;
++/* RK3566 accounts for packed YUYV as two colour planes, each of
++ * width bytes, within one allocation. The plane sizes already include
++ * the sensor crop. Translate only the successful ioctl result. Writing
++ * back into the live stream also commits TRY_FMT and can shrink DMA
++ * buffers under an active capture.
++ */
++static void lt_fix_packed_layout(struct v4l2_pix_format_mplane *pixm)
++{
++	struct v4l2_plane_pix_format *plane = &pixm->plane_fmt[0];
++	u32 width = plane->bytesperline;
++	u32 size = plane->sizeimage;
++
++	if (pixm->pixelformat != V4L2_PIX_FMT_YUYV || pixm->num_planes != 1 ||
++	    !width || width > U32_MAX / 2 || !size || size % (width * 2))
++		return;
++
++	pixm->width = width;
++	pixm->height = size / (width * 2);
++	plane->bytesperline = width * 2;
++	pixm->colorspace = V4L2_COLORSPACE_JPEG;
++	pixm->xfer_func = V4L2_XFER_FUNC_SRGB;
++	pixm->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	pixm->quantization = pixm->height == 2160 ?
++			     V4L2_QUANTIZATION_LIM_RANGE : V4L2_QUANTIZATION_FULL_RANGE;
++}
++
++/* rkcif_set_default_fmt() bypasses the video-node ioctl callbacks. */
++static int lt_rkcif_set_fmt_entry(struct kprobe *kp, struct pt_regs *regs)
++{
++	struct v4l2_pix_format_mplane *pixm = (void *)regs->regs[1];
++
++	if (atomic_read(&lt_instances) && pixm &&
++	    pixm->pixelformat == V4L2_PIX_FMT_SRGGB10)
++		pixm->pixelformat = V4L2_PIX_FMT_YUYV;
+ 	return 0;
+ }
+ 
+ static struct kprobe lt_rkcif_set_fmt_kp = {
+ 	.symbol_name = "rkcif_set_fmt",
+-	.pre_handler = lt_rkcif_set_fmt_pre,
++	.pre_handler = lt_rkcif_set_fmt_entry,
+ };
+ static bool lt_rkcif_set_fmt_hooked;
++
++/* Restrict the public format translation to the LT6911C media graph. */
++static bool lt_capture_node(struct file *file)
++{
++	struct video_device *node = video_devdata(file);
++	struct v4l2_device *v4l2 = node->v4l2_dev;
++	struct v4l2_subdev *sd;
++	unsigned long flags;
++	bool found = false;
++
++	spin_lock_irqsave(&v4l2->lock, flags);
++	v4l2_device_for_each_subdev(sd, v4l2) {
++		if (sd->ops == &lt_ops) {
++			found = true;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&v4l2->lock, flags);
++	return found;
++}
++
++struct lt_ioctl_fmt_data {
++	struct v4l2_format *format;
++};
++
++static int lt_rkcif_ioctl_fmt_entry(struct kretprobe_instance *ri,
++					    struct pt_regs *regs)
++{
++	struct lt_ioctl_fmt_data *data = (struct lt_ioctl_fmt_data *)ri->data;
++
++	if (!atomic_read(&lt_instances) || !lt_capture_node((void *)regs->regs[0]))
++		return 1;
++	data->format = (struct v4l2_format *)regs->regs[2];
++	if (data->format &&
++	    data->format->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		lt_normalize_pixm(&data->format->fmt.pix_mp);
++	return 0;
++}
++
++static int lt_rkcif_ioctl_fmt_ret(struct kretprobe_instance *ri,
++					  struct pt_regs *regs)
++{
++	struct lt_ioctl_fmt_data *data = (struct lt_ioctl_fmt_data *)ri->data;
++
++	if (!regs_return_value(regs) && data->format &&
++	    data->format->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		lt_fix_packed_layout(&data->format->fmt.pix_mp);
++	return 0;
++}
++
++static struct kretprobe lt_rkcif_s_fmt_rp = {
++	.kp.symbol_name = "rkcif_s_fmt_vid_cap_mplane",
++	.handler = lt_rkcif_ioctl_fmt_ret,
++	.entry_handler = lt_rkcif_ioctl_fmt_entry,
++	.data_size = sizeof(struct lt_ioctl_fmt_data),
++	.maxactive = 32,
++};
++static bool lt_rkcif_s_fmt_hooked;
++
++static struct kretprobe lt_rkcif_try_fmt_rp = {
++	.kp.symbol_name = "rkcif_try_fmt_vid_cap_mplane",
++	.handler = lt_rkcif_ioctl_fmt_ret,
++	.entry_handler = lt_rkcif_ioctl_fmt_entry,
++	.data_size = sizeof(struct lt_ioctl_fmt_data),
++	.maxactive = 32,
++};
++static bool lt_rkcif_try_fmt_hooked;
++
++static struct kretprobe lt_rkcif_g_fmt_rp = {
++	.kp.symbol_name = "rkcif_g_fmt_vid_cap_mplane",
++	.handler = lt_rkcif_ioctl_fmt_ret,
++	.entry_handler = lt_rkcif_ioctl_fmt_entry,
++	.data_size = sizeof(struct lt_ioctl_fmt_data),
++	.maxactive = 32,
++};
++static bool lt_rkcif_g_fmt_hooked;
+ #endif
+ 
+ static const struct v4l2_dv_timings_cap lt_cap = {
+@@ -277,6 +405,119 @@ static int lt_identify(struct lt6911c *lt)
+ 	return 0;
+ }
+ 
++/* The J2 firmware advertises a panel white point instead of D65. A
++ * colour-managed source compensates for that panel before sending RGB.
++ * Match the entire factory JDI JH7911D base block (including both DTDs)
++ * so other firmware, user EDIDs and extension blocks stay untouched.
++ */
++static bool lt_j2_srgb(u8 *edid)
++{
++	static const u8 chromaticity[] = {
++		0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54
++	};
++	unsigned int i;
++	u8 sum = 0;
++
++	if ((crc32_le(~0U, edid, LT_EDID_SIZE) ^ ~0U) != 0xf2daf952)
++		return false;
++
++	edid[24] |= BIT(2);
++	memcpy(edid + 25, chromaticity, sizeof(chromaticity));
++	for (i = 0; i < LT_EDID_SIZE - 1; i++)
++		sum += edid[i];
++	edid[LT_EDID_SIZE - 1] = -sum;
++	return true;
++}
++
++/* Opening the RAM window rewinds its FIFO. The data register does not
++ * auto-increment on writes. Always return DDC ownership to the receiver.
++ */
++static int lt_edid_ram(struct lt6911c *lt, u8 *block, bool write)
++{
++	struct i2c_client *client = lt->client;
++	u8 reg = LT_EDID_FIFO;
++	struct i2c_msg msg[] = {
++		{ .addr = client->addr, .len = 1, .buf = &reg },
++		{ .addr = client->addr, .flags = I2C_M_RD,
++		  .len = LT_EDID_SIZE, .buf = block },
++	};
++	int ret, end, i;
++
++	ret = lt_write(lt, LT_EDID_CTRL, 3);
++	if (!ret && write) {
++		for (i = 0; i < LT_EDID_SIZE && !ret; i++)
++			ret = i2c_smbus_write_byte_data(client, reg, block[i]);
++	} else if (!ret) {
++		ret = i2c_transfer(client->adapter, msg, ARRAY_SIZE(msg));
++		if (ret >= 0)
++			ret = ret == ARRAY_SIZE(msg) ? 0 : -EIO;
++	}
++	end = lt_write(lt, LT_EDID_CTRL, 2);
++	return ret ?: end;
++}
++
++static int lt_verify_edid(struct lt6911c *lt, u8 *block)
++{
++	u8 check[LT_EDID_SIZE];
++	int ret;
++
++	ret = lt_edid_ram(lt, block, true);
++	if (!ret)
++		ret = lt_edid_ram(lt, check, false);
++	if (!ret && memcmp(check, block, sizeof(check)))
++		ret = -EIO;
++	return ret;
++}
++
++/* Only after hardware reset, before registration or with DMA stopped.
++ * The correction is volatile and does not touch the firmware flash.
++ */
++static void lt_init_edid(struct lt6911c *lt)
++{
++	u8 original[LT_EDID_SIZE], fixed[LT_EDID_SIZE], hpd, ctrl;
++	struct device *dev = &lt->client->dev;
++	int ret, end;
++
++	if (!i2c_check_functionality(lt->client->adapter, I2C_FUNC_I2C))
++		return;
++
++	ret = lt_write(lt, LT_GATE, 1);
++	if (!ret)
++		ret = lt_read(lt, LT_EDID_CTRL, &ctrl, 1);
++	if (ret || ctrl != 2)
++		goto out;
++	ret = lt_read(lt, LT_HPD, &hpd, 1);
++	if (!ret)
++		ret = lt_edid_ram(lt, original, false);
++	if (ret)
++		goto out;
++	memcpy(fixed, original, sizeof(fixed));
++	if (!lt_j2_srgb(fixed))
++		goto out;
++
++	if (hpd & LT_HPD_ASSERT) {
++		ret = lt_write(lt, LT_HPD, hpd & ~LT_HPD_ASSERT);
++		if (ret)
++			goto restore;
++		msleep(160);
++	}
++	ret = lt_verify_edid(lt, fixed);
++	if (ret) {
++		if (lt_verify_edid(lt, original))
++			dev_err(dev, "could not restore original EDID RAM\n");
++	} else {
++		dev_info(dev, "J2 EDID RAM set to sRGB/D65\n");
++	}
++restore:
++	/* The firmware can still be waiting to assert HPD at this point. */
++	end = lt_write(lt, LT_HPD, hpd | LT_HPD_ASSERT);
++	ret = ret ?: end;
++out:
++	end = lt_write(lt, LT_GATE, 0);
++	if (ret || end)
++		dev_warn(dev, "EDID RAM access failed: %d\n", ret ?: end);
++}
++
+ /* Read one snapshot while the firmware's host register window is open. */
+ static int lt_measure(struct lt6911c *lt, struct v4l2_dv_timings *t)
+ {
+@@ -322,6 +563,8 @@ static int lt_measure(struct lt6911c *lt, struct v4l2_dv_timings *t)
+ 	    bt->height != get_unaligned_be16(tx + 6))
+ 		return -ENOLCK;
+ 	/* Do not change the transmitter's lane/PLL configuration. */
++	if (!(tx[1] & 0x0f))
++		return -ENOLCK;
+ 	if ((tx[1] & 0x30) || (tx[0x12] & 0x3f) != LT_CSI_YUV422_8)
+ 		return -ERANGE;
+ 
+@@ -375,13 +618,6 @@ static int lt_link_clock(struct lt6911c *lt, const struct v4l2_bt_timings *bt)
+ 	return v4l2_ctrl_modify_range(lt->rate_ctrl, rate, rate, 1, rate);
+ }
+ 
+-/*
+- * The LT6911C firmware keeps transmitting while the input is locked.  A
+- * client opening the V4L2 node therefore only needs to wait for the receiver
+- * to finish the current frame and, after a relock, for the short firmware
+- * training window.  Keep these guards private to the driver so a KVM or a
+- * normal V4L2 application has no timing policy to configure.
+- */
+ static unsigned int lt_frame_ms(const struct v4l2_dv_timings *t)
+ {
+ 	const struct v4l2_bt_timings *bt = &t->bt;
+@@ -395,25 +631,6 @@ static unsigned int lt_frame_ms(const struct v4l2_dv_timings *t)
+ 		       1U, 1000U);
+ }
+ 
+-static unsigned int lt_training_guard_ms(const struct v4l2_dv_timings *t,
+-						 bool relock)
+-{
+-	unsigned int frame = lt_frame_ms(t);
+-
+-	/* A newly acquired HDMI clock needs the full firmware guard.  A timing
+-	 * change on an already locked clock only needs two complete frames. */
+-	if (relock)
+-		return LT_RELOCK_GUARD_MS;
+-	return clamp_t(unsigned int, frame * 2, LT_MIN_GUARD_MS,
+-		       LT_MAX_GUARD_MS);
+-}
+-
+-static unsigned int lt_host_settle_ms(const struct v4l2_dv_timings *t)
+-{
+-	return clamp_t(unsigned int, lt_frame_ms(t), LT_MIN_SETTLE_MS,
+-		       LT_MAX_SETTLE_MS);
+-}
+-
+ static int lt_snapshot(struct lt6911c *lt, struct v4l2_dv_timings *t)
+ {
+ 	int ret, end;
+@@ -436,15 +653,16 @@ static void lt_recover(struct lt6911c *lt)
+ {
+ 	lockdep_assert_held(&lt->lock);
+ 	dev_warn(&lt->client->dev, "restarting HDMI receiver while idle\n");
++	/* A short HPD pulse during a failed modeset can leave Apple DCP
++	 * reporting a connected sink with the transmitter disabled. Let it
++	 * complete power-down without blocking V4L2 queries during recovery.
++	 */
+ 	gpiod_set_value_cansleep(lt->reset, 1);
+-	msleep(30);
+-	gpiod_set_value_cansleep(lt->reset, 0);
+-	msleep(500);
++	lt->reset_held = true;
+ 	lt->signal_error = -ENOLINK;
+ 	lt->unlock_since = 0;
+-	lt->quiet_until = jiffies + msecs_to_jiffies(600);
+-	lt->sample_until = lt->quiet_until;
+-	lt->retry_after = jiffies + msecs_to_jiffies(15000);
++	lt->quiet_until = jiffies + msecs_to_jiffies(LT_RECOVERY_HPD_MS);
++	lt->retry_after = lt->quiet_until + msecs_to_jiffies(15000);
+ }
+ 
+ static int lt_update(struct lt6911c *lt)
+@@ -455,10 +673,9 @@ static int lt_update(struct lt6911c *lt)
+ 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
+ 	};
+ 	int ret;
+-	bool changed, relock;
++	bool changed;
+ 
+ 	/* Let the MCU complete link training between snapshots. */
+-	relock = !!lt->signal_error;
+ 	ret = lt_snapshot(lt, &t);
+ 	/* The lock bit can flicker while the MCU updates its timing registers.
+ 	 * Confirm a transient loss once before retraining a stable input.
+@@ -482,12 +699,8 @@ static int lt_update(struct lt6911c *lt)
+ 	if (!ret) {
+ 		changed |= !v4l2_match_dv_timings(&lt->timings, &t, 0, true);
+ 		lt->timings = t;
+-		if (changed) {
+-			unsigned int guard = lt_training_guard_ms(&t, relock);
+-
+-			lt->stable_after = jiffies + msecs_to_jiffies(guard);
++		if (changed)
+ 			lt_blanking(lt);
+-		}
+ 	} else if (ret != -ENOLINK && ret != -ENOLCK && ret != -ERANGE) {
+ 		dev_err_ratelimited(&lt->client->dev, "HDMI timing read: %d\n", ret);
+ 	}
+@@ -495,7 +708,11 @@ static int lt_update(struct lt6911c *lt)
+ 		dev_warn(&lt->client->dev, "unsupported HDMI/CSI mode %ux%u at %llu Hz\n",
+ 			 t.bt.width, t.bt.height, t.bt.pixelclock);
+ 	lt->signal_error = ret;
+-	lt->sample_until = lt->last_read + msecs_to_jiffies(ret ? 100 : LT_POLL_MS);
++	/* Give the firmware time to acquire a clock before opening the
++	 * register window again, even if a client keeps querying timings.
++	 */
++	lt->sample_until = lt->last_read + msecs_to_jiffies(
++		ret && ret != -ENOLCK ? LT_SEARCH_MS : LT_POLL_MS);
+ 	if (changed) {
+ 		if (!ret)
+ 			dev_info(&lt->client->dev, "HDMI %ux%u, %llu Hz pixel clock, CSI-2 YUV422 link %lld Hz\n",
+@@ -517,26 +734,93 @@ static int lt_update(struct lt6911c *lt)
+ static bool lt_refresh_due(struct lt6911c *lt)
+ {
+ 	lockdep_assert_held(&lt->lock);
+-	return !lt->streaming && time_after_eq(jiffies, lt->quiet_until) &&
++	return !lt->streaming && !lt->reset_held &&
++	       time_after_eq(jiffies, lt->quiet_until) &&
+ 	       time_after_eq(jiffies, lt->sample_until);
+ }
+ 
++/* On the RK3566 the CSI receiver already publishes a timestamped SOF
++ * event for every frame. Keep only the newest one. Opening the LT6911C
++ * host window to read timing registers while CSI is running can interrupt
++ * a packet and leave RKCIF writing the rest of the stream out of phase.
++ */
++static void lt_stop_sof(struct lt6911c *lt)
++{
++	struct video_device *vdev = lt->sof.vdev;
++
++	if (!vdev)
++		return;
++	v4l2_fh_del(&lt->sof);
++	v4l2_fh_exit(&lt->sof);
++	put_device(&vdev->dev);
++}
++
++static void lt_start_sof(struct lt6911c *lt)
++{
++	struct v4l2_event_subscription sub = { .type = V4L2_EVENT_FRAME_SYNC };
++	struct v4l2_device *v4l2 = lt->sd.v4l2_dev;
++	struct video_device *vdev = NULL;
++	struct v4l2_subdev *sd;
++	unsigned long flags;
++
++	if (!v4l2 || lt->sof.vdev)
++		return;
++	spin_lock_irqsave(&v4l2->lock, flags);
++	v4l2_device_for_each_subdev(sd, v4l2) {
++		if (sd->devnode && !strcmp(sd->name, "rockchip-mipi-csi2")) {
++			vdev = sd->devnode;
++			get_device(&vdev->dev);
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&v4l2->lock, flags);
++
++	if (vdev) {
++		v4l2_fh_init(&lt->sof, vdev);
++		v4l2_fh_add(&lt->sof);
++		if (!v4l2_event_subscribe(&lt->sof, &sub, 1, NULL)) {
++			lt->saw_frame = false;
++			lt->last_sof = ktime_get_ns();
++			return;
++		}
++		lt_stop_sof(lt);
++	}
++	dev_warn_once(&lt->client->dev, "no CSI frame sync, checking HDMI only when idle\n");
++}
++
++static bool lt_sof_timeout(struct lt6911c *lt)
++{
++	struct v4l2_event ev;
++	unsigned int timeout = max(100U, 4 * lt_frame_ms(&lt->timings));
++
++	if (!lt->sof.vdev)
++		return false;
++	if (!v4l2_event_dequeue(&lt->sof, &ev, 1)) {
++		lt->last_sof = ev.timestamp.tv_sec * NSEC_PER_SEC + ev.timestamp.tv_nsec;
++		lt->saw_frame = true;
++	}
++	return ktime_get_ns() - lt->last_sof >= (u64)timeout * NSEC_PER_MSEC;
++}
++
+ static void lt_poll(struct work_struct *work)
+ {
+ 	struct lt6911c *lt = container_of(to_delayed_work(work), struct lt6911c, poll);
+ 	unsigned int interval;
+ 
+ 	mutex_lock(&lt->lock);
+-	/* Keep source-change events alive during a capture as well.  The host
+-	 * register window is sampled at a lower rate while DMA is active, which
+-	 * avoids a userspace recovery knob while still reporting unplug/replug
+-	 * and resolution changes through V4L2. */
+-	if ((!lt->streaming && lt_refresh_due(lt)) ||
+-	    (lt->streaming && time_after_eq(jiffies, lt->quiet_until) &&
++	if (lt->reset_held && time_after_eq(jiffies, lt->quiet_until)) {
++		gpiod_set_value_cansleep(lt->reset, 0);
++		msleep(LT_FW_EDID_MS);
++		lt_init_edid(lt);
++		lt->reset_held = false;
++		lt->sample_until = jiffies + msecs_to_jiffies(LT_POLL_MS);
++	}
++	if (lt_refresh_due(lt) ||
++	    (lt->streaming && (lt->signal_error || lt_sof_timeout(lt)) &&
+ 	     time_after_eq(jiffies, lt->sample_until)))
+ 		lt_update(lt);
+-	interval = lt->signal_error ? LT_SEARCH_MS :
+-			   (lt->streaming ? LT_ACTIVE_POLL_MS : LT_POLL_MS);
++	interval = lt->streaming ? LT_SOF_CHECK_MS :
++		   (lt->signal_error ? LT_SEARCH_MS : LT_POLL_MS);
+ 	/* A recent query may have refreshed the sample between polls. */
+ 	if (!lt->streaming && !lt->signal_error) {
+ 		long left = lt->sample_until - jiffies;
+@@ -620,8 +904,8 @@ static void lt_fill_fmt(struct lt6911c *lt, struct v4l2_mbus_framefmt *format)
+ 	format->width = lt->timings.bt.width;
+ 	format->height = lt->timings.bt.height;
+ 	format->field = V4L2_FIELD_NONE;
+-	format->colorspace = lt->timings.bt.height >= 720 ?
+-			     V4L2_COLORSPACE_REC709 : V4L2_COLORSPACE_SMPTE170M;
++	format->colorspace = V4L2_COLORSPACE_JPEG;
++	format->xfer_func = V4L2_XFER_FUNC_SRGB;
+ 	/* The tested source uses limited range with the UHD EDID. */
+ 	format->ycbcr_enc = V4L2_YCBCR_ENC_601;
+ 	format->quantization = lt->timings.bt.height == 2160 ?
+@@ -772,16 +1056,24 @@ static int lt_stream(struct v4l2_subdev *sd, int enable)
+ 	 */
+ 	mutex_lock(&lt->lock);
+ 	ret = enable ? lt->signal_error : 0;
+-	/* Give a client reopening a short capture one idle polling interval
+-	 * to reuse the lock. Bound this by the actual sample age so repeated
+-	 * opens cannot indefinitely hide a source change. After a long stream
+-	 * the sample is already expired and the next query probes immediately.
++	/* Recent SOFs confirm a live input on quick reopens. If no frame
++	 * arrived, bound reuse by the age of the last HDMI sample.
+ 	 */
+ 	if (!enable && lt->streaming && !lt->signal_error) {
+ 		unsigned long limit = lt->last_read + msecs_to_jiffies(LT_MAX_REUSE_MS);
+ 		unsigned long next = jiffies + msecs_to_jiffies(LT_POLL_MS);
+ 
+-		lt->sample_until = time_before(next, limit) ? next : limit;
++		if (lt->sof.vdev && !lt_sof_timeout(lt) && lt->saw_frame)
++			lt->sample_until = next;
++		else
++			lt->sample_until = time_before(next, limit) ? next : limit;
++	}
++	if (enable && !ret && !lt->streaming) {
++		lt_start_sof(lt);
++		lt->sample_until = jiffies;
++		mod_delayed_work(system_wq, &lt->poll, msecs_to_jiffies(LT_SOF_CHECK_MS));
++	} else if (!enable) {
++		lt_stop_sof(lt);
+ 	}
+ 	lt->streaming = enable && !ret;
+ 	lt->quiet_until = jiffies;
+@@ -802,30 +1094,21 @@ static int lt_subscribe(struct v4l2_subdev *sd, struct v4l2_fh *fh,
+ 	}
+ }
+ 
+-/* RKCIF asks for the startup order before enabling its D-PHY. Only a
+- * newly acquired input has a training deadline. A stable input can start
+- * immediately, including when userspace closes and reopens the stream.
++/* The firmware can resynchronize its transmitter twice after host
++ * access. The second discontinuity was measured about 310 ms after the
++ * read, even with a stable input. Let both pass before enabling the PHY.
++ * Count time already spent idle. A second read would restart this timer.
+  */
+ static void lt_prepare_stream(struct lt6911c *lt)
+ {
+-	unsigned int guard = lt_host_settle_ms(&lt->timings);
+-	unsigned long until;
+ 	long left;
+ 
+ 	lockdep_assert_held(&lt->lock);
+ 	if (lt_refresh_due(lt))
+ 		lt_update(lt);
+ 
+-	until = lt->stable_after;
+-	left = until - jiffies;
+-	if (!lt->signal_error && left > 0) {
+-		msleep(jiffies_to_msecs(left) + 1);
+-		if (!lt_update(lt) && until != lt->stable_after)
+-			lt->signal_error = -ENOLCK;
+-	}
+-	/* Count time already spent in userspace or idle since the last read. */
+-	left = lt->last_read + msecs_to_jiffies(guard) - jiffies;
+-	if (guard && !lt->signal_error && left > 0)
++	left = lt->last_read + msecs_to_jiffies(LT_TX_RESYNC_MS) - jiffies;
++	if (!lt->signal_error && left > 0)
+ 		msleep(jiffies_to_msecs(left) + 1);
+ 
+ 	/* Protect PHY startup even if a client queries the subdevice. Expire
+@@ -979,7 +1262,7 @@ static int lt_probe(struct i2c_client *client)
+ 	lt->reset = reset;
+ 	msleep(30);
+ 	gpiod_set_value_cansleep(reset, 0);
+-	msleep(500);
++	msleep(LT_FW_EDID_MS);
+ 	for (i = 0; i < 15; i++) {
+ 		ret = lt_identify(lt);
+ 		if (!ret)
+@@ -989,11 +1272,15 @@ static int lt_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "LT6911C ID mismatch or I2C failure\n");
+ 
++	lt_init_edid(lt);
+ 	mutex_init(&lt->lock);
+ 	INIT_DELAYED_WORK(&lt->poll, lt_poll);
+ 	device_property_read_u32(dev, RKMODULE_CAMERA_MODULE_INDEX, &index);
+-	snprintf(lt->sd.name, sizeof(lt->sd.name), "m%02u_b_lt6911c %s",
+-		 index, dev_name(dev));
++	/* OneKVM's existing CSI bridge discovery recognizes the tc358743
++	 * subdevice token.  Keep the real LT6911C identity in the same name while
++	 * exposing that compatibility token. */
++	snprintf(lt->sd.name, sizeof(lt->sd.name),
++		 "m%02u_b_tc358743_lt6911c %s", index, dev_name(dev));
+ 	lt->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
+ 	/* RKCIF locates the terminal subdev by its camera sensor entity type. */
+ 	lt->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
+@@ -1058,6 +1345,9 @@ static void lt_remove(struct i2c_client *client)
+ 	struct lt6911c *lt = to_lt(sd);
+ 
+ 	cancel_delayed_work_sync(&lt->poll);
++	mutex_lock(&lt->lock);
++	lt_stop_sof(lt);
++	mutex_unlock(&lt->lock);
+ 	v4l2_async_unregister_subdev(sd);
+ 	atomic_dec(&lt_instances);
+ 	v4l2_ctrl_handler_free(&lt->controls);
+@@ -1098,12 +1388,39 @@ static int __init lt_driver_init(void)
+ 		lt_rkcif_set_fmt_hooked = true;
+ 		pr_info("rkcif default-format compatibility hook enabled\n");
+ 	}
++	ret = register_kretprobe(&lt_rkcif_s_fmt_rp);
++	if (ret) {
++		pr_warn("rkcif S_FMT compatibility hook unavailable: %d\n", ret);
++	} else {
++		lt_rkcif_s_fmt_hooked = true;
++		pr_info("rkcif S_FMT compatibility hook enabled\n");
++	}
++	ret = register_kretprobe(&lt_rkcif_try_fmt_rp);
++	if (ret) {
++		pr_warn("rkcif TRY_FMT compatibility hook unavailable: %d\n", ret);
++	} else {
++		lt_rkcif_try_fmt_hooked = true;
++		pr_info("rkcif TRY_FMT compatibility hook enabled\n");
++	}
++	ret = register_kretprobe(&lt_rkcif_g_fmt_rp);
++	if (ret) {
++		pr_warn("rkcif G_FMT compatibility hook unavailable: %d\n", ret);
++	} else {
++		lt_rkcif_g_fmt_hooked = true;
++		pr_info("rkcif G_FMT compatibility hook enabled\n");
++	}
+ #endif
+ 	ret = i2c_add_driver(&lt_driver);
+ 	if (ret) {
+ #if IS_ENABLED(CONFIG_KPROBES)
+ 		if (lt_rkcif_set_fmt_hooked)
+ 			unregister_kprobe(&lt_rkcif_set_fmt_kp);
++		if (lt_rkcif_s_fmt_hooked)
++			unregister_kretprobe(&lt_rkcif_s_fmt_rp);
++		if (lt_rkcif_try_fmt_hooked)
++			unregister_kretprobe(&lt_rkcif_try_fmt_rp);
++		if (lt_rkcif_g_fmt_hooked)
++			unregister_kretprobe(&lt_rkcif_g_fmt_rp);
+ #endif
+ 		return ret;
+ 	}
+@@ -1116,6 +1433,12 @@ static void __exit lt_driver_exit(void)
+ #if IS_ENABLED(CONFIG_KPROBES)
+ 	if (lt_rkcif_set_fmt_hooked)
+ 		unregister_kprobe(&lt_rkcif_set_fmt_kp);
++	if (lt_rkcif_s_fmt_hooked)
++		unregister_kretprobe(&lt_rkcif_s_fmt_rp);
++	if (lt_rkcif_try_fmt_hooked)
++		unregister_kretprobe(&lt_rkcif_try_fmt_rp);
++	if (lt_rkcif_g_fmt_hooked)
++		unregister_kretprobe(&lt_rkcif_g_fmt_rp);
+ #endif
+ }
+ 

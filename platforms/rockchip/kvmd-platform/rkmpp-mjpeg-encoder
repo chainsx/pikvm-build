@@ -1,0 +1,6 @@
+enc
+log-level=1
+type=enc
+codecs=MJPEG
+max-width=4096
+max-height=2160

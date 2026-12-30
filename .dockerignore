@@ -1,0 +1,6 @@
+.git
+.pi-builder
+build
+images
+vendor
+config.mk

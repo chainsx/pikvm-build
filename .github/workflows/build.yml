@@ -1,0 +1,94 @@
+name: Build PiKVM
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+    inputs:
+      image_xz:
+        description: Compress the image with xz
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    # The kernel, U-Boot and image are built natively on an arm64 worker.
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [zero3, station-p2-rk628d]
+    env:
+      BOARD: ${{ matrix.board }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native arm64 Docker environment
+        run: |
+          test "$(uname -m)" = aarch64
+          docker version
+          make check-repository check-locks
+          scripts/test-locks.sh
+          scripts/test-tags.sh
+      - name: Restore locked Arch ARM and PiKVM archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/downloads/arch
+          key: ${{ matrix.board }}-arch-${{ hashFiles('config/arch-packages.lock') }}
+      - name: Build pinned firmware and pacman packages
+        run: |
+          make packages
+          # The next target checks cached inputs and SHA-256 before reuse.
+          # Keep the pinned U-Boot sources for the sandbox boot test.
+          rm -rf build/{firefly-kernel-obj,firefly-kernel-rootfs,sources/{kernel,u-boot}-firefly-rk356x-vendor}
+          rm -rf build/{kernel-obj,kernel-rootfs,u-boot-obj,sources/linux-rockchip,sources/rkbin}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pikvm-${{ matrix.board }}-bootloader
+          path: |
+            build/artifacts/u-boot-*.bin
+            build/artifacts/u-boot-*.bin.sha256
+          if-no-files-found: error
+      - name: Build image and verify boot files, packages and storage growth
+        run: |
+          image_xz=
+          if [[ "${{ github.event_name }}" != workflow_dispatch || "${{ inputs.image_xz }}" == true ]]; then
+            image_xz=1
+          fi
+          # Deliberate PiKVM defaults for this board image:
+          # root/root, Web UI admin/admin, IPMI admin/admin.
+          make image TEST_BOOT=1 TEST_GROW=1 IMAGE_XZ="$image_xz" \
+            ROOT_PASSWD=root \
+            WEBUI_ADMIN_PASSWD=admin \
+            IPMI_ADMIN_PASSWD=admin
+          make verify
+          git diff --exit-code -- config/ boards/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pikvm-${{ matrix.board }}-packages
+          path: build/packages/
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pikvm-${{ matrix.board }}-manifest
+          path: build/manifest/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pikvm-${{ matrix.board }}-image
+          path: |
+            images/*-${{ matrix.board }}/*/*-[0-9]*.img
+            images/*-${{ matrix.board }}/*/*-[0-9]*.img.sha1
+            images/*-${{ matrix.board }}/*/*-[0-9]*.img.xz
+            images/*-${{ matrix.board }}/*/*-[0-9]*.img.xz.sha1
+            images/*-${{ matrix.board }}/*/*-[0-9]*.sha256
+          if-no-files-found: error

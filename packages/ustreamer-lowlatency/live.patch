@@ -1,0 +1,66 @@
+--- a/src/libs/queue.c
++++ b/src/libs/queue.c
+@@ -107,5 +107,5 @@
+ 	US_MUTEX_LOCK(q->mutex);
+ 	const uint size = q->size;
+ 	US_MUTEX_UNLOCK(q->mutex);
+-	return (bool)(q->capacity - size);
++	return size == 0;
+ }
+--- a/src/libs/capture.c
++++ b/src/libs/capture.c
+@@ -583,6 +583,11 @@
+ }
+ 
+ bool _capture_is_buffer_valid(const us_capture_s *cap, const struct v4l2_buffer *buf, const u8 *data) {
++	// Never let a damaged CSI buffer become an H.264 reference frame.
++	if (buf->flags & V4L2_BUF_FLAG_ERROR) {
++		return false;
++	}
++
+ 	// Workaround for broken, corrupted frames:
+ 	// Under low light conditions corrupted frames may get captured.
+ 	// The good thing is such frames are quite small compared to the regular frames.
+--- a/src/ustreamer/stream.c
++++ b/src/ustreamer/stream.c
+@@ -563,6 +563,8 @@
+ 	us_stream_runtime_s *const run = stream->run;
+ 
+ 	int once = 0;
++	const ldf retry_until = us_get_now_monotonic() + 4;
++	ldf next_blank = 0;
+ 	while (!atomic_load(&stream->run->stop)) {
+ 		const char *blank_reason = "< NO LIVE VIDEO >";
+ 
+@@ -588,7 +590,8 @@
+ 			|| stream->drm != NULL
+ #			endif
+ 		);
+-		switch (us_capture_open(stream->cap)) {
++		const int status = us_capture_open(stream->cap);
++		switch (status) {
+ 			case 0: break;
+ 			case US_ERROR_NO_DEVICE:
+ 				blank_reason = (
+@@ -653,12 +656,18 @@
+ 			US_LOG_INFO("Device error, exiting ...");
+ 			us_process_suicide();
+ 		}
+-		for (uint i = 0; i < stream->error_delay * 10; ++i) {
++		// Probe lost HDMI timing at 5 Hz during a modeset. Keep the
++		// offline slate at 1 Hz and back off on a sustained disconnect.
++		const bool searching = (status == US_ERROR_NO_SYNC || status == US_ERROR_NO_SIGNAL
++			|| status == US_ERROR_NO_CABLE);
++		const uint ticks = (searching && stream->error_delay == 1 && us_get_now_monotonic() < retry_until
++			? 2 : stream->error_delay * 10);
++		for (uint i = 0; i < ticks; ++i) {
+ 			if (atomic_load(&run->stop)) {
+ 				break;
+ 			}
+-			if (i % 10 == 0) {
+-				// Каждую секунду повторяем blank
++			if (us_get_now_monotonic() >= next_blank) {
++				next_blank = us_get_now_monotonic() + 1;
+ 				uint width = stream->cap->run->width;
+ 				uint height = stream->cap->run->height;
+ 				if (width == 0 || height == 0) {

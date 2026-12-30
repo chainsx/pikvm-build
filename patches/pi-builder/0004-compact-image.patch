@@ -1,0 +1,22 @@
+--- a/toolbox/disk
++++ b/toolbox/disk
+@@ -103,6 +103,9 @@
+                 cmd.extend(["-n", mkfs.label])
+         elif mkfs.fs == "ext4":
+             cmd.append("/usr/bin/mkfs.ext4")
++            if mkfs.label == "PIMSD":
++                # Format for the final size, not the tiny initial volume.
++                cmd.extend(["-b", "4096", "-i", "65536"])
+             if mkfs.label:
+                 cmd.extend(["-L", mkfs.label])
+             if mkfs.reserved:
+@@ -142,7 +145,8 @@
+             size = mkfs.end
+         else:
+             size = mkfs.begin
+-    size += 2048 * 1024 * 1024  # + 2Gb
++    # Fixed-size partitions need only room for the secondary GPT.
++    size += (1 if filesystems[-1].end else 2048) * 1024 * 1024
+     size -= size % 4096  # Align
+     print(size)
+ 

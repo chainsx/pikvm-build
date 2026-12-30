@@ -1,0 +1,64 @@
+# Don't touch this file otherwise your device may stop working.
+# Use override.yaml to modify required settings.
+# You can find a working configuration in /usr/share/kvmd/configs.default/kvmd.
+
+kvmd:
+    hid:
+        type: otg
+
+    atx:
+        type: disabled
+
+    msd:
+        type: otg
+
+    streamer:
+        quality: 90
+        desired_fps:
+            default: 60
+            max: 60
+        h264_boost: true
+        h264_gop:
+            default: 30
+        h264_bitrate:
+            default: 12000
+        cmd:
+            - "/usr/lib/pikvm/ustreamer-encoder"
+            - "--device=/dev/kvmd-video"
+            - "--persistent"
+            - "--dv-timings"
+            - "--format=yuyv"
+            # Four buffers starve CIF at QHD; larger pools add UHD latency.
+            - "--buffers=5"
+            - "--quality={quality}"
+            - "--desired-fps={desired_fps}"
+            - "--drop-same-frames=30"
+            - "--unix={unix}"
+            - "--unix-rm"
+            - "--unix-mode=0660"
+            - "--exit-on-parent-death"
+            - "--process-name-prefix={process_name_prefix}"
+            - "--notify-parent"
+            - "--no-log-colors"
+            - "--cpu-scaling-governor-idle=schedutil"
+            - "--cpu-scaling-governor-active=performance"
+            - "--jpeg-sink=kvmd::ustreamer::jpeg"
+            - "--jpeg-sink-mode=0660"
+            - "--h264-sink=kvmd::ustreamer::h264"
+            - "--h264-sink-mode=0660"
+            - "--h264-bitrate={h264_bitrate}"
+            - "--h264-gop={h264_gop}"
+
+
+media:
+    memsink:
+        h264:
+            sink: "kvmd::ustreamer::h264"
+
+
+vnc:
+    memsink:
+        jpeg:
+            sink: "kvmd::ustreamer::jpeg"
+        h264:
+            sink: "kvmd::ustreamer::h264"

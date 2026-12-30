@@ -1,0 +1,12 @@
+diff --git a/dkms.conf b/dkms.conf
+index 7f9abc2..bab60f9 100644
+--- a/dkms.conf
++++ b/dkms.conf
+@@ -4,4 +4,7 @@ BUILT_MODULE_NAME[0]="lt6911c"
+ DEST_MODULE_LOCATION[0]="/updates/dkms"
+ BUILD_EXCLUSIVE_KERNEL="^6[.]1[.].*-vendor-rk35xx$"
+ BUILD_EXCLUSIVE_ARCH="^(aarch64|arm64)$"
++# DKMS reports the native Arch Linux ARM name as aarch64, while the Linux
++# source tree uses arm64 as its architecture directory.
++MAKE[0]="make -C ${kernel_source_dir} M=${dkms_tree}/${module}/${module_version}/build ARCH=arm64"
+ AUTOINSTALL="yes"

@@ -1,0 +1,29 @@
+#!/usr/bin/python3
+"""Run PiKVM's gadget setup against the RK 6.1 configfs interface."""
+import os
+
+from kvmd.apps import otg
+
+
+# The BSP supports standard HID reports and a single MSD inquiry string, but
+# not the extra HID labels, wake-on-write or a separate CD-ROM identity.
+_write = otg._write
+
+
+def write_attribute(path, value):
+    if os.path.basename(path) in {"function_name", "wakeup_on_write", "inquiry_string_cdrom"}:
+        if not os.path.exists(path):
+            return
+    _write(path, value)
+
+
+if __name__ == "__main__":
+    otg._write = write_attribute
+    otg.main()
+    # Wait only for local udev permissions, never for host enumeration.
+    if os.path.exists('/run/pikvm-otg-starting'):
+        import subprocess
+        subprocess.run(['/usr/bin/udevadm', 'wait', '--timeout=3', '--initialized=yes',
+                        '/dev/kvmd-hid-keyboard', '/dev/kvmd-hid-mouse', '/dev/kvmd-hid-mouse-alt'],
+                       check=False)
+        os.unlink('/run/pikvm-otg-starting')

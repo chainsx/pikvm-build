@@ -1,0 +1,14 @@
+#!/bin/bash
+# Keep kvmd's provisioning (host keys, TLS, machine ID, etc.) intact, but
+# never run its destructive MSD formatter on this board's GPT layout.
+set -euo pipefail
+[[ -f /boot/pikvm.txt ]] || exit 0
+# GNU patch creates temporary files even with stdout as the destination.
+# /run is a tmpfs and the root filesystem is still read-only here.
+config=$(cd /run && patch --silent --batch --forward --fuzz=0 -o - -r - \
+  /usr/bin/kvmd-bootconfig /usr/lib/pikvm/bootconfig.patch)
+[[ $config == *'/usr/lib/pikvm/grow-msd'* && $config != *'mkfs.'* ]]
+if [[ ${1:-} == --check ]]; then
+  exec /bin/bash -n -c "$config"
+fi
+exec /bin/bash -c "$config" kvmd-bootconfig "$@"

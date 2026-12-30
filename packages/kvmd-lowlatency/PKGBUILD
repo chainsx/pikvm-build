@@ -1,0 +1,44 @@
+source "$startdir/../versions.env"
+pkgname=kvmd-lowlatency
+pkgver=$KVMD_VERSION
+pkgrel=$LATENCY_PKGREL
+pkgdesc='Service-local PiKVM browser and streaming adaptations for SBCs'
+arch=(any)
+license=(GPL-3.0-or-later)
+depends=("kvmd=$KVMD_VERSION-$KVMD_PKGREL")
+makedepends=(patch python)
+_archive="kvmd-$KVMD_VERSION-$KVMD_PKGREL-any.pkg.tar.xz"
+source=("$_archive" lowlatency.patch)
+noextract=("$_archive")
+sha256sums=("$(awk -v name="$_archive" '$1=="kvmd" && $5==name {print $4}' /arch-packages.lock)"
+            8ceb67fbb5390c4d3af9e0b1c932ba3a1eba5b888137926c1b663a1726279255)
+_web=usr/share/kvmd/web/share/js/kvm
+_apps=usr/lib/python$(python -c 'import sys;print("%d.%d"%sys.version_info[:2])')/site-packages/kvmd/apps
+
+prepare() {
+  bsdtar -xf "$_archive" --strip-components 8 "$_apps/kvmd/info/health.py"
+  bsdtar -xf "$_archive" --strip-components 7 "$_apps/media/server.py"
+  bsdtar -xf "$_archive" --strip-components 7 "$_web"/{stream,stream_media,stream_janus,mouse}.js
+  patch --batch -p1 --fuzz=0 < lowlatency.patch
+  python -m py_compile health.py server.py
+}
+
+# Keep the signed upstream package intact. Only the indicated systemd service
+# sees its patched files, and an incompatible kvmd upgrade cannot slip past.
+package() {
+  local prefix=/usr/lib/pikvm/lowlatency unit path
+  for unit in kvmd kvmd-media kvmd-nginx; do
+    local dropin="$pkgdir/usr/lib/systemd/system/$unit.service.d/lowlatency.conf"
+    install -dm755 "${dropin%/*}"
+    echo '[Service]' > "$dropin"
+    case $unit in
+      kvmd) paths=("$_apps/kvmd/info/health.py") ;;
+      kvmd-media) paths=("$_apps/media/server.py") ;;
+      kvmd-nginx) paths=("$_web"/{stream,stream_media,stream_janus,mouse}.js) ;;
+    esac
+    for path in "${paths[@]}"; do
+      install -Dm644 -t "$pkgdir$prefix" "${path##*/}"
+      echo "BindReadOnlyPaths=$prefix/${path##*/}:/$path" >> "$dropin"
+    done
+  done
+}

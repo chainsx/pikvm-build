@@ -1,0 +1,49 @@
+#!/bin/sh
+# Launch ustreamer through Rockchip MPP when the board has the VPU device and
+# the libv4l-rkmpp userspace plugin. Keep a software-JPEG fallback so a missing
+# VPU node does not make the PiKVM lose its video stream completely.
+set -eu
+
+PREFIX=/opt/rkmpp
+CONVERT="${PREFIX}/lib/libv4l/v4l2convert.so"
+PLUGIN="${PREFIX}/lib/libv4l/plugins/libv4l-rkmpp.so"
+MJPEG_DEV=/dev/video-enc-mjpeg
+H264_DEV=/dev/video-enc-h264
+
+hw=no
+if [ -r "${CONVERT}" ] && [ -r "${PLUGIN}" ] \
+    && [ -r "${MJPEG_DEV}" ] && [ -e /dev/mpp_service ]; then
+    hw=yes
+fi
+
+h264=no
+if [ "${hw}" = yes ] && [ -r "${H264_DEV}" ]; then
+    h264=yes
+fi
+
+if [ "${h264}" = no ]; then
+    # ustreamer has no software H.264 encoder. Remove H.264 sink arguments if
+    # the VPU is unavailable; JPEG can still be served by the CPU path.
+    # Iterate the original list while rotating retained arguments to the tail.
+    for arg do
+        shift
+        case "${arg}" in
+            --h264-*) ;;
+            *) set -- "$@" "${arg}" ;;
+        esac
+    done
+fi
+
+if [ "${hw}" = yes ]; then
+    export LD_LIBRARY_PATH="${PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    export LD_PRELOAD="${CONVERT}"
+    if [ "${h264}" = yes ]; then
+        set -- "--h264-m2m-device=${H264_DEV}" "$@"
+    fi
+    exec /usr/lib/pikvm/ustreamer \
+        --encoder=m2m-video \
+        --m2m-device="${MJPEG_DEV}" \
+        --workers=2 "$@"
+fi
+
+exec /usr/lib/pikvm/ustreamer --encoder=cpu --workers=4 "$@"

@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""Overlap cold Python imports with gadget setup, not with HID access."""
+import os
+import time
+
+from kvmd.apps.kvmd import main
+
+
+if __name__ == '__main__':
+    deadline = time.monotonic() + 20
+    while os.path.exists('/run/pikvm-otg-starting'):
+        if time.monotonic() >= deadline:
+            # Retry through the stock service's Restart=always policy.
+            raise SystemExit('Timed out waiting for USB gadget setup')
+        time.sleep(0.025)
+    main()

@@ -1,0 +1,808 @@
+diff --git a/include/libv4l-rkmpp-enc.h b/include/libv4l-rkmpp-enc.h
+index bdf8fc35bd42f0f2fcf1797d66e7f6e45c7185f0..ba92cb07856f53c0004716edcd3ec3cbff2bc372 100644
+--- a/include/libv4l-rkmpp-enc.h
++++ b/include/libv4l-rkmpp-enc.h
+@@ -68,6 +68,8 @@ struct rkmpp_enc_context {
+ 
+ 	struct {
+ 		int quality;
++		/* Set by V4L2_CID_JPEG_COMPRESSION_QUALITY, which then wins. */
++		bool quality_set;
+ 	} mjpeg;
+ 
+ 	enum {
+diff --git a/include/libv4l-rkmpp.h b/include/libv4l-rkmpp.h
+index 9e8820e5f395e5f3d5f82d17ecd4ae3d39e5097c..0263571b094859b795e984151a8254c35dd00393 100644
+--- a/include/libv4l-rkmpp.h
++++ b/include/libv4l-rkmpp.h
+@@ -110,6 +110,10 @@ extern int rkmpp_log_level;
+ #define MPP_VIDEO_CodingNone	MPP_VIDEO_CodingUnused
+ 
+ #define RKMPP_MB_DIM		16
++
++/* Floor for a defaulted compressed sizeimage; a JPEG's headers alone are
++ * larger than width*height once the picture gets small enough. */
++#define RKMPP_MIN_COMPRESSED_SIZE	(128 * 1024)
+ #define RKMPP_SB_DIM		64
+ 
+ #define RKMPP_MAX_PLANES	3
+@@ -181,6 +185,12 @@ enum rkmpp_buffer_flag {
+ struct rkmpp_buffer {
+ 	TAILQ_ENTRY(rkmpp_buffer) entry;
+ 	MppBuffer rkmpp_buf;
++	/*
++	 * The caller's dma-buf, imported for one frame instead of copied into
++	 * rkmpp_buf. Held from QBUF until the encoder has the packet, i.e.
++	 * until the hardware is done reading it. NULL when not in use.
++	 */
++	MppBuffer import_buf;
+ 
+ 	int index;
+ 
+@@ -236,6 +246,18 @@ struct rkmpp_buf_queue {
+ 	pthread_cond_t queue_cond;
+ 	pthread_mutex_t queue_mutex;
+ 
++
++	/*
++	 * The size requested by S_FMT, before try_fmt rounded it up to whole
++	 * macroblocks. "format" carries the rounded size because that is what
++	 * sizes the buffers; the encoder has to be told the real one, or a
++	 * 1080-line frame is encoded, and marked in the bitstream, as 1088.
++	 */
++	uint32_t visible_width;
++	uint32_t visible_height;
++
++	/* Set once an input dma-buf was too small to import. */
++	bool import_refused;
+ 	const struct rkmpp_fmt *rkmpp_format;
+ 	struct v4l2_pix_format_mplane format;
+ 
+@@ -300,6 +322,9 @@ struct rkmpp_context {
+ 	unsigned int max_height;
+ 	char *codecs;
+ 
++	/* Import encoder input dma-bufs rather than copy them. */
++	bool import_dmabuf;
++
+ 	void *data;
+ };
+ 
+@@ -501,6 +526,8 @@ void rkmpp_finish_flushing(struct rkmpp_context *ctx,
+ int rkmpp_to_v4l2_buffer(struct rkmpp_context *ctx,
+ 			 struct rkmpp_buffer *rkmpp_buffer,
+ 			 struct v4l2_buffer *buffer);
++void rkmpp_release_import(struct rkmpp_buffer *rkmpp_buffer);
++
+ int rkmpp_from_v4l2_buffer(struct rkmpp_context *ctx,
+ 			   struct v4l2_buffer *buffer,
+ 			   struct rkmpp_buffer *rkmpp_buffer);
+diff --git a/meson.build b/meson.build
+index dc2db520f907de850d0c8e1906a612389bcba82b..68606348ab5eea318e4c89685ff0aeebd9e41f7b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -9,6 +9,9 @@ project(
+ libthreads_dep = dependency('threads')
+ libv4l_dep = dependency('libv4l2')
+ mpp_dep = dependency('rockchip_mpp')
++# log10()/round(), for the MJPEG quality the encoder reads back out of a
++# bitrate. MPP's .pc happens to pull libm in too; do not rely on it.
++libm_dep = meson.get_compiler('c').find_library('m', required : false)
+ rga_dep = dependency('librga', required : false)
+ egl_dep = dependency('egl', required : false)
+ glesv2_dep = dependency('glesv2', required : false)
+@@ -38,6 +41,7 @@ deps = [
+   libthreads_dep,
+   libv4l_dep,
+   mpp_dep,
++  libm_dep,
+ ]
+ 
+ if rga_dep.found()
+diff --git a/src/libv4l-rkmpp-enc.c b/src/libv4l-rkmpp-enc.c
+index c583ed595d8524ddc70c7c380af4c6b545d6c6ca..9f1e816141dff3d2db00c10b325621c600966a0d 100644
+--- a/src/libv4l-rkmpp-enc.c
++++ b/src/libv4l-rkmpp-enc.c
+@@ -12,6 +12,7 @@
+  *  GNU General Public License for more details.
+  */
+ 
++#include <math.h>
+ #include <signal.h>
+ #include <unistd.h>
+ 
+@@ -113,11 +114,70 @@ static struct rkmpp_fmt rkmpp_enc_fmts[] = {
+ 			.max_height = 1088,
+ 			.step_height = RKMPP_MB_DIM,
+ 		}
++	},
++	/*
++	 * The same encoder under the fourcc that V4L2 defines for a single
++	 * still image. MJPEG is a sequence of these, and MPP is handed the
++	 * identical coding type either way, but an application asking for
++	 * one JPEG per buffer is entitled to say so - ustreamer's m2m-image
++	 * encoder does, and was refused. Note "JPEG" is a substring of
++	 * "MJPEG", so a device configured with codecs=MJPEG exposes both.
++	 */
++	{
++		.name = "JPEG",
++		.fourcc = V4L2_PIX_FMT_JPEG,
++		.num_planes = 1,
++		.type = MPP_VIDEO_CodingMJPEG,
++		.format = MPP_FMT_BUTT,
++		.frmsize = {
++			.min_width = 96,
++			.max_width = 1920,
++			.step_width = RKMPP_MB_DIM,
++			.min_height = 96,
++			.max_height = 1088,
++			.step_height = RKMPP_MB_DIM,
++		}
+ 	}
+ };
+ 
+ static int rkmpp_enc_apply_rc_cfg(struct rkmpp_enc_context *enc);
+ 
++/*
++ * Recover the JPEG quality a client meant from the bitrate it sent.
++ *
++ * ustreamer has two ways to drive a hardware JPEG encoder and they differ in
++ * exactly the wrong place. --encoder=m2m-image sets
++ * V4L2_CID_JPEG_COMPRESSION_QUALITY but always copies each frame into the
++ * encoder's buffer; --encoder=m2m-video hands over the capture dma-buf
++ * instead, which is what lets the VPU read the frame in place, but has no
++ * quality control at all - it turns --quality into a bitrate and sends
++ * V4L2_CID_MPEG_VIDEO_BITRATE. The quality factor here is pinned (see
++ * rkmpp_enc_apply_mjpeg_cfg), so that bitrate does nothing, and every
++ * --quality became 80: kvmd's quality setting silently stopped working.
++ *
++ * The conversion is deterministic - us_m2m_mjpeg_encoder_init() in
++ * ustreamer's src/ustreamer/m2m.c - and one-to-one over 1..100, so the
++ * quality can be read back out. Rather than invert it in floating point,
++ * run it forward for every quality and accept only an exact match. A
++ * bitrate that matches nothing - a different client, or a ustreamer that
++ * changed its formula - leaves the quality alone instead of guessing.
++ */
++static int rkmpp_mjpeg_quality_from_bitrate(int bitrate)
++{
++	const double b_min = 25, b_max = 20000, step = 25;
++	int quality;
++
++	for (quality = 1; quality <= 100; quality++) {
++		double kbps = log10(quality) * (b_max - b_min) / 2 + b_min;
++
++		kbps = step * round(kbps / step);
++		if ((int)(kbps * 1000) == bitrate)
++			return quality;
++	}
++
++	return 0;
++}
++
+ static int rkmpp_put_frame(struct rkmpp_enc_context *enc)
+ {
+ 	struct rkmpp_context *ctx = enc->ctx;
+@@ -171,7 +231,10 @@ static int rkmpp_put_frame(struct rkmpp_enc_context *enc)
+ 	mpp_frame_set_ver_stride(frame, enc->vstride);
+ 	mpp_frame_set_fmt(frame, rkmpp_fmt->format);
+ 
+-	mpp_frame_set_buffer(frame, rkmpp_buffer->rkmpp_buf);
++	/* The frame takes its own reference; ours goes once encoded. */
++	mpp_frame_set_buffer(frame, rkmpp_buffer->import_buf ?
++			     rkmpp_buffer->import_buf :
++			     rkmpp_buffer->rkmpp_buf);
+ 
+ 	/* Use pts to track frame buffer */
+ 	mpp_frame_set_pts(frame, rkmpp_buffer->index);
+@@ -376,6 +439,13 @@ static void *encoder_thread_fn(void *data)
+ 
+ 		rkmpp_buffer->timestamp = frame_buffer->timestamp;
+ 
++		/*
++		 * The packet is out, so the hardware has finished reading the
++		 * input. Let go of an imported dma-buf before the caller can
++		 * dequeue the buffer and recycle what is behind it.
++		 */
++		rkmpp_release_import(frame_buffer);
++
+ 		LOGV(2, "return frame: %d(%" PRIu64 ")\n",
+ 		     index, frame_buffer->timestamp);
+ 
+@@ -531,7 +601,45 @@ static int rkmpp_enc_apply_mjpeg_cfg(struct rkmpp_enc_context *enc)
+ 		goto err;
+ 	}
+ 
+-	mpp_enc_cfg_set_s32(cfg, "jpeg:q_factor", enc->mjpeg.quality ? enc->mjpeg.quality : 80);
++	/*
++	 * Pin the quality factor instead of leaving the rate controller a
++	 * range to hunt within. Two reasons. Constant quality is what MJPEG
++	 * is for - a screen that is not changing should cost nothing, not a
++	 * steady bitrate. And with a range, identical input encodes to
++	 * different bytes every frame, which silently defeats any consumer
++	 * that drops duplicate frames by comparing them: ustreamer's
++	 * --drop-same-frames went from dropping ~59 of 60 to almost none,
++	 * and an idle screen went from 1 fps on the wire to 12.
++	 */
++	{
++		int qf = enc->mjpeg.quality;
++
++		/*
++		 * A client that never set the quality may have sent it as a
++		 * bitrate instead - see rkmpp_mjpeg_quality_from_bitrate().
++		 * Resolved here rather than when the control arrives, because
++		 * ustreamer sets its controls before its format, and until the
++		 * format is set this encoder does not know it is a JPEG one.
++		 */
++		if (!enc->mjpeg.quality_set && enc->bitrate) {
++			int from_bitrate =
++				rkmpp_mjpeg_quality_from_bitrate(enc->bitrate);
++
++			if (from_bitrate)
++				qf = from_bitrate;
++			else
++				LOG("bitrate %d maps to no JPEG quality\n",
++				    enc->bitrate);
++		}
++
++		if (!qf)
++			qf = 80;
++
++		LOGV(1, "jpeg quality: %d\n", qf);
++		mpp_enc_cfg_set_s32(cfg, "jpeg:q_factor", qf);
++		mpp_enc_cfg_set_s32(cfg, "jpeg:qf_min", qf);
++		mpp_enc_cfg_set_s32(cfg, "jpeg:qf_max", qf);
++	}
+ 
+ 	ret = ctx->mpi->control(ctx->mpp, MPP_ENC_SET_CFG, cfg);
+ 	if (ret != MPP_OK) {
+@@ -565,8 +673,12 @@ static int rkmpp_enc_apply_input_cfg(struct rkmpp_enc_context *enc)
+ 		goto err;
+ 	}
+ 
+-	enc->width = enc->crop.width ? enc->crop.width : fmt->width;
+-	enc->height = enc->crop.height ? enc->crop.height : fmt->height;
++	enc->width = enc->crop.width ? enc->crop.width :
++		(ctx->output.visible_width ?
++		 ctx->output.visible_width : fmt->width);
++	enc->height = enc->crop.height ? enc->crop.height :
++		(ctx->output.visible_height ?
++		 ctx->output.visible_height : fmt->height);
+ 	enc->hstride = fmt->plane_fmt[0].bytesperline;
+ 	enc->vstride = fmt->plane_fmt[0].sizeimage /
+ 		fmt->plane_fmt[0].bytesperline;
+@@ -720,6 +832,7 @@ static int rkmpp_enc_streamon(struct rkmpp_enc_context *enc,
+ 		enc->type = VP8;
+ 		break;
+ 	case V4L2_PIX_FMT_MJPEG:
++	case V4L2_PIX_FMT_JPEG:
+ 		enc->type = MJPEG;
+ 		break;
+ 	default:
+@@ -758,7 +871,26 @@ static int rkmpp_enc_streamon(struct rkmpp_enc_context *enc,
+ 			goto err_destroy_mpp;
+ 		}
+ 
+-		enc->needs_header = true;
++		/*
++		 * An out-of-band header is only needed when the bitstream
++		 * does not carry one. With MPP_ENC_HEADER_MODE_EACH_IDR the
++		 * SPS/PPS arrive in front of every IDR, so there is nothing
++		 * to send separately.
++		 *
++		 * This is also what unblocks a client that asks for inline
++		 * headers and allocates one buffer per queue, which is the
++		 * ordinary V4L2 M2M arrangement and what ustreamer does. The
++		 * separate-header path below consumes the CAPTURE buffer
++		 * before it will look at the OUTPUT queue, and then loops
++		 * without releasing the frame the client queued. A client
++		 * that dequeues OUTPUT before CAPTURE - the documented order,
++		 * since the input buffer is the one it needs back first -
++		 * blocks in VIDIOC_DQBUF forever, while this thread waits for
++		 * a CAPTURE buffer the client cannot return because it is
++		 * blocked. Both sides then sit still with no error anywhere.
++		 */
++		enc->needs_header = (enc->header_mode !=
++				     MPP_ENC_HEADER_MODE_EACH_IDR);
+ 	} else if (enc->type == VP8) {
+ 		/* Apply vp8's special configs */
+ 		if (rkmpp_enc_apply_vp8_cfg(enc) < 0) {
+@@ -975,16 +1107,70 @@ static int rkmpp_enc_h264_convert_profile(int profile)
+ {
+ 	switch (profile) {
+ 	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
++	/*
++	 * Constrained baseline is baseline minus the three features this
++	 * encoder never emits anyway: no FMO, no ASO, no redundant slices.
++	 * VEPU2 produces a conformant constrained-baseline stream whenever
++	 * it is asked for baseline, so the two map to the same thing here.
++	 * Refusing it is not a safe conservatism either - it is the profile
++	 * WebRTC requires, and the one ustreamer asks for unconditionally.
++	 */
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
+ 		return MPP_H264_PROFILE_BASELINE;
+ 	case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
+ 		return MPP_H264_PROFILE_MAIN;
+ 	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH:
++	/*
++	 * Constrained high is high without B-frames, which is all this
++	 * encoder can do: B-frames are rejected outright further down.
++	 */
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH:
+ 		return MPP_H264_PROFILE_HIGH;
+ 	default:
+ 		return -1;
+ 	}
+ }
+ 
++/*
++ * V4L2 passes an enumerator; MPP wants the level_idc that goes in the SPS.
++ * They are unrelated numbers - V4L2_MPEG_VIDEO_H264_LEVEL_4_0 is 11, and
++ * level_idc 11 is level 1.1 - so handing the enumerator straight through
++ * marks a 1080p stream as level 1.1, whose limits it exceeds by two orders
++ * of magnitude. Decoders that trust the SPS then size their buffers for
++ * 99 macroblocks and fail.
++ */
++static int rkmpp_enc_h264_convert_level(int level)
++{
++	static const int levels[] = {
++		[V4L2_MPEG_VIDEO_H264_LEVEL_1_0] = 10,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_1B]  = 9,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_1_1] = 11,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_1_2] = 12,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_1_3] = 13,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_2_0] = 20,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_2_1] = 21,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_2_2] = 22,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_3_0] = 30,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_3_1] = 31,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_3_2] = 32,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_4_0] = 40,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_4_1] = 41,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_4_2] = 42,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_5_0] = 50,
++		[V4L2_MPEG_VIDEO_H264_LEVEL_5_1] = 51,
++	};
++
++	if (level < 0 || level >= (int)ARRAY_SIZE(levels) || !levels[level])
++		return -1;
++
++	/*
++	 * Level 1b is level_idc 11 with constraint_set3_flag, not level_idc
++	 * 9. MPP's h264e_set_cfg() knows that convention and takes 9 for it,
++	 * which is why this table is not simply "level * 10".
++	 */
++	return levels[level];
++}
++
+ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 				 struct v4l2_ext_controls *ext_ctrls)
+ {
+@@ -994,20 +1180,20 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 
+ 	ENTER();
+ 
++	/*
++	 * V4L2_CID_JPEG_COMPRESSION_QUALITY is handled below but lives in the
++	 * JPEG class, so this check made it unreachable: a control that was
++	 * implemented all along could never be set.
++	 */
+ 	if (ext_ctrls->ctrl_class != V4L2_CTRL_CLASS_MPEG &&
+-	    ext_ctrls->ctrl_class != V4L2_CID_MPEG_CLASS)
++	    ext_ctrls->ctrl_class != V4L2_CID_MPEG_CLASS &&
++	    ext_ctrls->ctrl_class != V4L2_CTRL_CLASS_JPEG)
+ 		RETURN_ERR(EINVAL, -1);
+ 
+ 	for (i = 0; i < ext_ctrls->count; i++) {
+ 		ctrl = &ext_ctrls->controls[i];
+ 
+ 		switch (ctrl->id) {
+-		case V4L2_CID_MPEG_VIDEO_H264_I_PERIOD:
+-			if (ctrl->value) {
+-				LOGE("not supporting I-period\n");
+-				RETURN_ERR(EINVAL, -1);
+-			}
+-			break;
+ 		case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE:
+ 			if (ctrl->value !=
+ 			    V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED) {
+@@ -1019,6 +1205,13 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 		case V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM:
+ 			/* Automatically configured */
+ 			break;
++		/*
++		 * Two spellings of one request. PREPEND_SPSPPS_TO_IDR is the
++		 * H.264-specific control; REPEAT_SEQ_HEADER predates it and
++		 * is what ustreamer sets. Both mean "put the parameter sets
++		 * in front of every IDR", which is MPP_ENC_HEADER_MODE_EACH_IDR.
++		 */
++		case V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER:
+ 		case V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR:
+ 			if (ctrl->value)
+ 				enc->header_mode = MPP_ENC_HEADER_MODE_EACH_IDR;
+@@ -1027,6 +1220,16 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 
+ 			LOGV(1, "header mode: %d\n", ctrl->value);
+ 
++			/*
++			 * Inline headers make the out-of-band one redundant,
++			 * and emitting both would put a second copy of the
++			 * SPS/PPS in front of the first IDR. See the comment
++			 * in rkmpp_enc_streamon() for why this matters far
++			 * more than a duplicated header.
++			 */
++			enc->needs_header = (enc->header_mode !=
++					     MPP_ENC_HEADER_MODE_EACH_IDR);
++
+ 			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply header mode\n");
+@@ -1070,6 +1273,13 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 			enc->bitrate = ctrl->value;
+ 			LOGV(1, "bitrate: %d\n", enc->bitrate);
+ 
++			if (enc->type == MJPEG && !enc->mjpeg.quality_set &&
++			    ctx->mpp_streaming &&
++			    rkmpp_enc_apply_mjpeg_cfg(enc) < 0) {
++				LOGE("failed to apply compression quality\n");
++				RETURN_ERR(errno, -1);
++			}
++
+ 			if (rkmpp_is_streaming(ctx) &&
+ 			    rkmpp_enc_apply_rc_cfg(enc) < 0) {
+ 				LOGE("failed to apply bitrate\n");
+@@ -1126,7 +1336,15 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 			}
+ 			break;
+ 		case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+-			enc->h264.level = ctrl->value;
++			enc->h264.level =
++				rkmpp_enc_h264_convert_level(ctrl->value);
++			if (enc->h264.level < 0) {
++				enc->h264.level = 40;
++				LOGE("unsupported h264 level: %d\n",
++				     ctrl->value);
++				RETURN_ERR(EINVAL, -1);
++			}
++
+ 			LOGV(1, "h264 level: %d\n", enc->h264.level);
+ 
+ 			if (rkmpp_is_streaming(ctx) &&
+@@ -1173,7 +1391,46 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 				RETURN_ERR(errno, -1);
+ 			}
+ 			break;
++		/*
++		 * I-period and GOP size are one knob on this encoder.
++		 *
++		 * V4L2 separates them: GOP_SIZE is the IDR interval and
++		 * H264_I_PERIOD is the I-frame interval within an open GOP,
++		 * so they differ only for a stream with non-IDR I-frames.
++		 * VEPU2 has no such mode - every intra frame it produces is
++		 * an IDR - and MPP exposes one control, "rc:gop", for both.
++		 *
++		 * So the two V4L2 controls collapse onto rc:gop. Refusing
++		 * I_PERIOD was the more honest reading of the spec, but it
++		 * cost more than it bought: ustreamer sets only I_PERIOD,
++		 * never GOP_SIZE, and treats a failed control as fatal, so
++		 * the refusal made the encoder unreachable rather than
++		 * merely approximate.
++		 */
++		case V4L2_CID_MPEG_VIDEO_H264_I_PERIOD:
+ 		case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
++			/*
++			 * Zero means "leave it alone", not "zero".
++			 *
++			 * V4L2 reads a GOP/I-period of 0 as an open-ended one -
++			 * only the very first frame is an IDR - and this
++			 * encoder has no such mode. Passing it through is not
++			 * a harmless approximation either: MPP's rate
++			 * controller sizes a ring buffer from it, and
++			 * mpp_data_init_v2() rejects size <= 0, so
++			 * bits_model_param_init() fails with "gop_bits init
++			 * fail gop_len 0" and the encoder comes up without a
++			 * working rate controller.
++			 *
++			 * kvmd's default for h264_gop happens to be 0, which
++			 * is how a value nobody typed reaches us.
++			 */
++			if (!ctrl->value) {
++				LOGV(1, "gop size 0: keeping %d\n",
++				     enc->gop_size);
++				break;
++			}
++
+ 			enc->gop_size = ctrl->value;
+ 			LOGV(1, "gop size: %d\n", enc->gop_size);
+ 
+@@ -1206,6 +1463,7 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 			break;
+ 		case V4L2_CID_JPEG_COMPRESSION_QUALITY:
+ 			enc->mjpeg.quality = ctrl->value;
++			enc->mjpeg.quality_set = true;
+ 			LOGV(1, "jpeg quality: %d\n", enc->mjpeg.quality);
+ 
+ 			if (rkmpp_is_streaming(ctx) &&
+@@ -1224,6 +1482,22 @@ static int rkmpp_enc_s_ext_ctrls(struct rkmpp_enc_context *enc,
+ 	return 0;
+ }
+ 
++static int rkmpp_enc_s_ctrl(struct rkmpp_enc_context *enc,
++			    struct v4l2_control *ctrl)
++{
++	struct v4l2_ext_control ext_ctrl = {
++		.id = ctrl->id,
++		.value = ctrl->value,
++	};
++	struct v4l2_ext_controls ext_ctrls = {
++		.ctrl_class = V4L2_CTRL_ID2CLASS(ctrl->id),
++		.count = 1,
++		.controls = &ext_ctrl,
++	};
++
++	return rkmpp_enc_s_ext_ctrls(enc, &ext_ctrls);
++}
++
+ static int rkmpp_enc_cmd(struct rkmpp_enc_context *enc,
+ 			 struct v4l2_encoder_cmd *cmd)
+ {
+@@ -1379,6 +1653,19 @@ int rkmpp_enc_ioctl(void *data, unsigned long cmd, void *arg)
+ 	case VIDIOC_S_EXT_CTRLS:
+ 		ret = rkmpp_enc_s_ext_ctrls(enc, arg);
+ 		break;
++	case VIDIOC_S_CTRL:
++		/*
++		 * Every control this plugin understands is already implemented,
++		 * but only behind S_EXT_CTRLS. Applications that use the older
++		 * single-control ioctl - ustreamer among them - got ENOTTY from
++		 * the default case and gave up before touching a format, which
++		 * made the encoder look unusable when only the doorbell was
++		 * missing. Wrap and forward; the class comes from the ID, so an
++		 * out-of-class control still fails in one place, inside
++		 * rkmpp_enc_s_ext_ctrls().
++		 */
++		ret = rkmpp_enc_s_ctrl(enc, arg);
++		break;
+ 	case VIDIOC_ENCODER_CMD:
+ 		ret = rkmpp_enc_cmd(enc, arg);
+ 		break;
+diff --git a/src/libv4l-rkmpp.c b/src/libv4l-rkmpp.c
+index f826f44ba68ee0d73e8820590e8e872be0a17df3..0c7b4888e617ff1e0a48bf1b4023e747acef1a9f 100644
+--- a/src/libv4l-rkmpp.c
++++ b/src/libv4l-rkmpp.c
+@@ -97,6 +97,7 @@ static void rkmpp_destroy_buffers(struct rkmpp_buf_queue *queue)
+ 
+ 	if (queue->buffers) {
+ 		for (i = 0; i < queue->num_buffers; i++) {
++			rkmpp_release_import(&queue->buffers[i]);
+ 			if (rkmpp_buffer_locked(&queue->buffers[i]))
+ 				mpp_buffer_put(queue->buffers[i].rkmpp_buf);
+ 		}
+@@ -138,6 +139,8 @@ void rkmpp_reset_queue(struct rkmpp_context *ctx,
+ 	for (i = 0; i < queue->num_buffers; i++) {
+ 		rkmpp_buffer = &queue->buffers[i];
+ 
++		rkmpp_release_import(rkmpp_buffer);
++
+ 		if (rkmpp_buffer_error(rkmpp_buffer))
+ 			rkmpp_buffer_clr_error(rkmpp_buffer);
+ 
+@@ -342,8 +345,27 @@ int rkmpp_try_fmt(struct rkmpp_context *ctx, struct v4l2_format *f)
+ 
+ 	if (compressed) {
+ 		if (pix_fmt_mp->plane_fmt[0].sizeimage == 0) {
+-			LOGE("sizeimage of compressed format must be given\n");
+-			RETURN_ERR(EINVAL, -1);
++			/*
++			 * V4L2 has the driver fill sizeimage in, not the
++			 * application; requiring it here rejects callers that
++			 * are doing nothing wrong. ustreamer sets it only for
++			 * H.264 - for MJPEG it leaves the field at zero and
++			 * expects a default - so this refusal is the whole
++			 * reason it cannot use the MJPEG encoder.
++			 *
++			 * One byte per padded pixel. A 1080p JPEG of pure
++			 * noise at quality 80, which is far worse than any
++			 * screen, measured under half of that.
++			 */
++			uint32_t size =
++				round_up(pix_fmt_mp->width, RKMPP_MB_DIM) *
++				round_up(pix_fmt_mp->height, RKMPP_MB_DIM);
++
++			if (size < RKMPP_MIN_COMPRESSED_SIZE)
++				size = RKMPP_MIN_COMPRESSED_SIZE;
++
++			pix_fmt_mp->plane_fmt[0].sizeimage = size;
++			LOGV(1, "defaulted compressed sizeimage to %d\n", size);
+ 		}
+ 
+ 		pix_fmt_mp->num_planes = fmt->num_planes;
+@@ -406,11 +428,15 @@ int rkmpp_try_fmt(struct rkmpp_context *ctx, struct v4l2_format *f)
+ int rkmpp_s_fmt(struct rkmpp_context *ctx, struct v4l2_format *f)
+ {
+ 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
++	uint32_t req_width, req_height;
+ 	struct rkmpp_buf_queue *queue;
+ 	int ret;
+ 
+ 	ENTER();
+ 
++	req_width = pix_fmt_mp->width;
++	req_height = pix_fmt_mp->height;
++
+ 	queue = rkmpp_get_queue(ctx, f->type);
+ 	if (!queue)
+ 		RETURN_ERR(errno, -1);
+@@ -437,6 +463,21 @@ int rkmpp_s_fmt(struct rkmpp_context *ctx, struct v4l2_format *f)
+ 		rkmpp_find_fmt(ctx, pix_fmt_mp->pixelformat);
+ 	queue->format = *pix_fmt_mp;
+ 
++	/*
++	 * Undo the macroblock rounding, and only that. try_fmt both rounds up
++	 * and clamps to the hardware's limits; a clamp must stand, so accept
++	 * the requested size only when it sits within one macroblock below
++	 * what came back.
++	 */
++	queue->visible_width = pix_fmt_mp->width;
++	queue->visible_height = pix_fmt_mp->height;
++	if (req_width && req_width <= pix_fmt_mp->width &&
++	    pix_fmt_mp->width - req_width < RKMPP_MB_DIM)
++		queue->visible_width = req_width;
++	if (req_height && req_height <= pix_fmt_mp->height &&
++	    pix_fmt_mp->height - req_height < RKMPP_MB_DIM)
++		queue->visible_height = req_height;
++
+ 	LEAVE();
+ 	return 0;
+ }
+@@ -916,6 +957,7 @@ static int rkmpp_parse_options(struct rkmpp_context *ctx, int fd)
+ #define OPT_MAX_WIDTH "max-width="
+ #define OPT_MAX_HEIGHT "max-height="
+ #define OPT_CODECS "codecs="
++#define OPT_IMPORT_DMABUF "import-dmabuf="
+ #define OPT_MATCH(o) (!strncmp(option, o, strlen(o)))
+ #define OPT_VALUE_INT(o) (atoi(&option[strlen(o)]))
+ #define OPT_VALUE_STR(o) (&option[strlen(o)])
+@@ -967,6 +1009,8 @@ static int rkmpp_parse_options(struct rkmpp_context *ctx, int fd)
+ 			if (ctx->codecs)
+ 				free(ctx->codecs);
+ 			ctx->codecs = strdup(OPT_VALUE_STR(OPT_CODECS));
++		} else if (OPT_MATCH(OPT_IMPORT_DMABUF)) {
++			ctx->import_dmabuf = !!OPT_VALUE_INT(OPT_IMPORT_DMABUF);
+ 		} else {
+ 			LOGV(1, "unknown options\n");
+ 			RETURN_ERR(ENODEV, -1);
+@@ -1002,6 +1046,8 @@ static void *plugin_init(int fd)
+ 	if (!ctx)
+ 		RETURN_ERR(ENOMEM, NULL);
+ 
++	ctx->import_dmabuf = true;
++
+ 	if (rkmpp_parse_options(ctx, fd) < 0){
+ 		LOGV(1, "failed to parse option\n");
+ 		goto err_free_ctx;
+diff --git a/src/utils.c b/src/utils.c
+index 127433920eab5a6f537cd882afb123ad66c7e592..56e7dec9fea40b1dd5d06f2e352d77ea877bb624 100644
+--- a/src/utils.c
++++ b/src/utils.c
+@@ -13,9 +13,80 @@
+  */
+ 
+ #include <sys/mman.h>
++#include <unistd.h>
+ 
+ #include "libv4l-rkmpp.h"
+ 
++void rkmpp_release_import(struct rkmpp_buffer *rkmpp_buffer)
++{
++	if (!rkmpp_buffer->import_buf)
++		return;
++
++	mpp_buffer_put(rkmpp_buffer->import_buf);
++	rkmpp_buffer->import_buf = NULL;
++}
++
++/*
++ * Hand the caller's dma-buf to MPP as it is, instead of mapping it and
++ * copying it into one of our own buffers.
++ *
++ * The copy is the expensive part of this plugin by a wide margin. A capture
++ * buffer exported by a non-coherent device is mapped uncached, so the CPU
++ * reads it at a fraction of normal memory speed: a 1080p YUYV frame is 4 MB,
++ * and copying it out cost ~27 ms of a core per frame on RK3399 - more than
++ * the encoder spent on the frame. The hardware does not need any of that.
++ * VEPU2 reads its input by fd through its own IOMMU, and MPP's EXT_DMA
++ * allocator only maps a buffer if somebody asks for a CPU pointer, which the
++ * encoder path does not.
++ *
++ * The buffer has to cover what the hardware reads, not what the frame
++ * holds, and those differ. VEPU2 reads whole macroblock rows, so a 1080-line
++ * frame is fetched as 1088 lines: given a buffer of exactly 1080, the last
++ * row runs off the end and the encoder's IOMMU faults on the first address
++ * past it (measured: a read at buffer + 1081 * stride, then a hung VPU and a
++ * reset). Our own buffers are sized from the macroblock-rounded format, so
++ * the copy never had this problem. Import only a dma-buf at least that big;
++ * anything smaller - which is every capture buffer that is sized to its
++ * frame exactly - is copied as before.
++ *
++ * Returns 0 when imported, -1 to fall back to copying.
++ */
++static int rkmpp_import_dmabuf(struct rkmpp_buf_queue *queue,
++			       struct rkmpp_buffer *rkmpp_buffer)
++{
++	int fd = rkmpp_buffer->planes[0].fd;
++	uint32_t need = queue->format.plane_fmt[0].sizeimage;
++	MppBufferInfo info;
++	off_t size;
++
++	rkmpp_release_import(rkmpp_buffer);
++
++	size = lseek(fd, 0, SEEK_END);
++	if (size <= 0 || (uint64_t)size < need) {
++		if (!queue->import_refused)
++			LOG("dma-buf %d is %ld bytes, the encoder reads %u: "
++			    "copying instead\n", fd, (long)size, need);
++		queue->import_refused = true;
++		return -1;
++	}
++
++	memset(&info, 0, sizeof(info));
++	info.type = MPP_BUFFER_TYPE_EXT_DMA;
++	info.fd = fd;
++	info.size = size;
++	info.index = rkmpp_buffer->index;
++
++	if (mpp_buffer_import(&rkmpp_buffer->import_buf, &info) != MPP_OK) {
++		LOGE("failed to import dma-buf %d\n", fd);
++		rkmpp_buffer->import_buf = NULL;
++		return -1;
++	}
++
++	LOGV(2, "imported dma-buf %d (%ld bytes) for buffer %d\n",
++	     fd, (long)size, rkmpp_buffer->index);
++	return 0;
++}
++
+ static int rkmpp_copy_buffer(struct rkmpp_context *ctx,
+ 			     struct rkmpp_buffer *rkmpp_buffer,
+ 			     struct v4l2_buffer *buffer, int copy_to)
+@@ -42,6 +113,16 @@ static int rkmpp_copy_buffer(struct rkmpp_context *ctx,
+ 	if (!queue)
+ 		return -1;
+ 
++	/* Raw frames into an encoder: let the hardware read them in place. */
++	if (!copy_to && buffer->memory == V4L2_MEMORY_DMABUF &&
++	    !ctx->is_decoder && ctx->import_dmabuf &&
++	    queue == &ctx->output && buffer->length == 1 &&
++	    !rkmpp_buffer->planes[0].data_offset &&
++	    !rkmpp_import_dmabuf(queue, rkmpp_buffer)) {
++		LEAVE();
++		return 0;
++	}
++
+ 	rkmpp_ptr = mpp_buffer_get_ptr(rkmpp_buffer->rkmpp_buf);
+ 
+ 	/* Prepare access */
+@@ -54,8 +135,22 @@ static int rkmpp_copy_buffer(struct rkmpp_context *ctx,
+ 
+ 		if (buffer->memory == V4L2_MEMORY_DMABUF) {
+ 			int fd = rkmpp_buffer->planes[i].fd;
++			/*
++			 * Only ask for the access this direction needs.
++			 * copy_to reads from the MPP buffer and writes here;
++			 * the other way round this mapping is read-only.
++			 *
++			 * It matters because VIDIOC_EXPBUF with flags == 0
++			 * gives a read-only dma-buf - videobuf2 passes
++			 * flags & O_ACCMODE straight through, and O_RDONLY is
++			 * zero - so demanding PROT_WRITE to import a capture
++			 * buffer fails on a caller that did nothing wrong.
++			 * ustreamer exports exactly that way, which is why
++			 * its INPUT-DMA queue never got off the ground here.
++			 */
+ 			addrs[i] = mmap(NULL, sizes[i],
+-					PROT_READ | PROT_WRITE,
++					copy_to ? (PROT_READ | PROT_WRITE)
++						: PROT_READ,
+ 					MAP_SHARED, fd, offsets[i]);
+ 			if (addrs[i] == MAP_FAILED)
+ 				goto out;

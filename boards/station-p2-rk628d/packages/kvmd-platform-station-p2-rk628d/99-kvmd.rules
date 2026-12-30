@@ -1,0 +1,7 @@
+# RKCIF creates stream_cif_mipi_id0 video nodes for the RK628D graph.
+# Keep the PiKVM name stable even when another V4L2 node appears first.
+KERNEL=="video[0-9]*", SUBSYSTEM=="video4linux", ATTR{name}=="stream_cif_mipi_id0", GROUP="kvmd", SYMLINK+="kvmd-video", TAG+="systemd"
+KERNEL=="hidg0", GROUP="kvmd", SYMLINK+="kvmd-hid-keyboard"
+KERNEL=="hidg1", GROUP="kvmd", SYMLINK+="kvmd-hid-mouse"
+KERNEL=="hidg2", GROUP="kvmd", SYMLINK+="kvmd-hid-mouse-alt"
+KERNEL=="gpiochip0", SYMLINK+="kvmd-gpio"

@@ -1,0 +1,18 @@
+source "$startdir/../versions.env"
+pkgname=uboot-zero3
+pkgver=$UBOOT_VERSION
+pkgrel=$UBOOT_PKGREL
+pkgdesc='Radxa ZERO 3 SD loader and U-Boot FIT (no automatic raw disk writes)'
+arch=(aarch64)
+license=(GPL-2.0-or-later LicenseRef-Rockchip)
+options=(!strip !debug)
+source=(u-boot-rockchip.bin rkbin.LICENSE)
+sha256sums=()
+for _file in "${source[@]}"; do
+  sha256sums+=("$(awk -v f="$_file" '$2==f {print $1}' "$startdir/../firmware.sha256")")
+done
+
+package() {
+  install -Dm644 -t "$pkgdir/usr/lib/u-boot/zero3" u-boot-rockchip.bin
+  install -Dm644 rkbin.LICENSE "$pkgdir/usr/share/licenses/$pkgname/rkbin.LICENSE"
+}

@@ -1,0 +1,44 @@
+--- a/kvmd-bootconfig
++++ b/kvmd-bootconfig
+@@ -52,6 +52,12 @@
+ 
+ # shellcheck disable=SC1091
+ source /usr/lib/kvmd/platform || true
++
++# Grow before rw, so a failure leaves the root and boot filesystems read-only
++# and the first-boot flag in place for retry.
++if [ -n "$FIRSTBOOT$FIRST_BOOT" ]; then
++	/usr/lib/pikvm/grow-msd
++fi
+ 
+ rw
+ 
+@@ -120,28 +126,6 @@
+ 	kvmd-gencert --do-the-thing
+ 	kvmd-gencert --do-the-thing --vnc
+ 
+-	if grep -q 'X-kvmd\.otgmsd' /etc/fstab; then
+-		part=$(grep 'X-kvmd\.otgmsd' /etc/fstab | awk '{print $1}')
+-		# shellcheck disable=SC2206
+-		splitted=(${part//=/ })
+-		if [ "${splitted[0]}" == LABEL ]; then
+-			label=${splitted[1]}
+-			part=$(blkid -c /dev/null -L "$label")
+-		else
+-			label=PIMSD
+-		fi
+-		unset splitted
+-		disk=/dev/$(lsblk -no pkname "$part")
+-		npart=$(cat "/sys/class/block/${part//\/dev\//}/partition")
+-		umount "$part"
+-		parted "$disk" -a optimal -s resizepart "$npart" 100%
+-		yes | mkfs.ext4 -L "$label" -F -m 0 "$part"
+-		# ensure udev database is up-to-date after mkfs, otherwise mount won't find the fstab entry
+-		udevadm trigger --settle --action=change "$part"
+-		mount "$part"
+-		unset disk part npart label
+-	fi
+-
+ 	make_avahi_service
+ 
+ 	# fc-cache is required for installed X server
